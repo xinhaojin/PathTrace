@@ -7,7 +7,11 @@ use eframe::egui;
 use egui::{Color32, RichText};
 
 use pathtrace_core::engine::{run_trace, CancelToken};
-use pathtrace_core::model::{HopResult, Protocol, TraceConfig, TraceEvent, TraceSummary};
+use pathtrace_core::model::{
+    parse_max_hops, parse_max_silent, HopResult, Protocol, TraceConfig, TraceEvent, TraceSummary,
+    MAX_HOPS_DEFAULT, MAX_HOPS_MAX, MAX_HOPS_MIN, MAX_SILENT_DEFAULT, MAX_SILENT_MAX,
+    MAX_SILENT_MIN,
+};
 use pathtrace_core::portprobe::{test_port, PortTestResult, PortVerdict};
 use pathtrace_core::report::{conclusion, render_report};
 use pathtrace_core::util;
@@ -44,6 +48,50 @@ enum Msg {    Started(TraceConfig),
     Error(String),
 }
 
+/// 参数输入框的内容宽。`TextEdit::desired_width` 不含 margin，实际占位还要加
+/// 左右各 2px（见 `num_field`），所以外框是 30。
+const PARAM_FIELD_INNER_W: f32 = 26.0;
+
+/// 参数组总宽：两对「标签 24 + 间距 8 + 输入框 30」，再加组间间距 8。
+///
+/// 这个数字必须精确：760px 窗口首行扣掉表单与主题开关后只剩约 146px（TCP）/
+/// 140px（ICMP），组宽一旦超了就会掉行，切换协议时工具栏会上下跳。
+const PARAM_GROUP_W: f32 = (24.0 + 8.0 + 30.0) * 2.0 + 8.0;
+
+/// 窄参数输入框：两位数字够用，居中显示，高度与工具栏其它控件对齐。
+fn num_field<'a>(buf: &'a mut String, hint: &'static str) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(buf)
+        .hint_text(hint)
+        .desired_width(PARAM_FIELD_INNER_W)
+        .margin(egui::Margin::symmetric(2, 7))
+        .min_size(egui::Vec2::new(30.0, 34.0))
+        .horizontal_align(egui::Align::Center)
+}
+
+/// 失焦归一：能解析就夹紧写回，不能解析（空、字母、超长）保留旧值，
+/// 最后把缓冲重写成规范数字——输入框里永远只显示合法值。
+///
+/// 幂等，没有副作用，所以在禁用瞬间误触 `lost_focus` 也不会出问题。
+fn sync_num_field(buf: &mut String, value: &mut u8, parse: fn(&str) -> Option<u8>) {
+    if let Some(v) = parse(buf) {
+        *value = v;
+    }
+    *buf = value.to_string();
+}
+
+/// 校验两个参数框的文本。成功返回夹紧后的值，失败返回可直接进状态栏的提示。
+fn parse_params(hops: &str, silent: &str) -> Result<(u8, u8), String> {
+    match (parse_max_hops(hops), parse_max_silent(silent)) {
+        (Some(h), Some(s)) => Ok((h, s)),
+        (None, _) => Err(format!(
+            "最大跳数需为 {MAX_HOPS_MIN}–{MAX_HOPS_MAX} 之间的数字"
+        )),
+        (_, None) => Err(format!(
+            "静默跳数需为 {MAX_SILENT_MIN}–{MAX_SILENT_MAX} 之间的数字"
+        )),
+    }
+}
+
 pub struct App {
     host: String,
     port: String,
@@ -66,6 +114,13 @@ pub struct App {
     scale_max: f32,
     /// 抖动条比例尺上限（百分比）。同样是单调递增。
     jitter_max: f32,
+    /// 最大跳数：已提交的合法值。`start()`、状态栏兜底、非法输入回退都用它。
+    max_hops: u8,
+    /// 输入框缓冲，只在渲染与编辑时用。与 `max_hops` 在失焦和启动时同步。
+    max_hops_buf: String,
+    /// 连续无应答终止阈值，语义同上。
+    max_silent: u8,
+    max_silent_buf: String,
     #[cfg(debug_assertions)]
     auto_done: bool,
 }
@@ -104,6 +159,10 @@ impl App {
             applied_theme: None,
             scale_max: 20.0,
             jitter_max: 20.0,
+            max_hops: MAX_HOPS_DEFAULT,
+            max_hops_buf: MAX_HOPS_DEFAULT.to_string(),
+            max_silent: MAX_SILENT_DEFAULT,
+            max_silent_buf: MAX_SILENT_DEFAULT.to_string(),
             #[cfg(debug_assertions)]
             auto_done: false,
         }
@@ -179,8 +238,17 @@ impl App {
         };
 
         self.host = "34.0.224.125".to_string();
-        self.proto = Protocol::Tcp;
-        self.port = "443".to_string();
+        // 协议可覆盖：ComboBox 的宽度随文本变化（ICMP 比 TCP 宽约 6px），
+        // 而工具栏首行余量只有 8–30px，折行与否必须三种协议都截一张核对。
+        self.proto = std::env::var("PATHTRACE_PROTO")
+            .ok()
+            .and_then(|v| Protocol::parse(&v))
+            .unwrap_or(Protocol::Tcp);
+        self.port = if self.proto == Protocol::Icmp {
+            String::new()
+        } else {
+            "443".to_string()
+        };
         // 演示数据也当作已提权，免得文档截图里多出一条 debug 构建才有的权限提示
         self.is_admin = true;
         let mut hops = vec![
@@ -256,12 +324,30 @@ impl App {
         };
     }
 
+    /// 把两个参数框的文本提交为真值。成功时顺手把缓冲写成规范数字，
+    /// 失败时返回可直接放进状态栏的中文提示。
+    ///
+    /// 失焦时已经归一过一次，这里只是保底：用户可能在没失焦的情况下直接点「开始」。
+    fn commit_params(&mut self) -> Result<(), String> {
+        let (h, s) = parse_params(&self.max_hops_buf, &self.max_silent_buf)?;
+        self.max_hops = h;
+        self.max_silent = s;
+        self.max_hops_buf = h.to_string();
+        self.max_silent_buf = s.to_string();
+        Ok(())
+    }
+
     fn start(&mut self) {
         let host = self.host.trim().to_string();
         if host.is_empty() {
             self.error = Some("请输入目标 IP 或域名".to_string());
             return;
         }
+        if let Err(msg) = self.commit_params() {
+            self.error = Some(msg);
+            return;
+        }
+        let (max_hops, max_silent) = (self.max_hops, self.max_silent);
         let port_raw: u16 = self.port.trim().parse().unwrap_or(0);
         let port = if self.proto == Protocol::Icmp { 0 } else { port_raw };
 
@@ -292,6 +378,8 @@ impl App {
             if port != 0 {
                 cfg.port = port;
             }
+            cfg.max_hops = max_hops;
+            cfg.max_consecutive_silent = max_silent;
             let _ = tx.send(Msg::Started(cfg.clone()));
 
             let tx_hop = tx.clone();
@@ -512,6 +600,55 @@ impl App {
                         toggle = true;
                     }
 
+                    // 参数组：整组不能拆行，所以放不下时主动断到下一行。
+                    // `horizontal_wrapped` 会逐个 widget 判断换行，不管的话
+                    // 「静默」标签和它的输入框会被拆到两行去。
+                    let need = PARAM_GROUP_W + 8.0 + widgets::SWITCH_W;
+                    // 必须用 available_size_before_wrap：wrapping 布局下
+                    // available_width 返回的是整行宽度，判断永远为真。
+                    if ui.available_size_before_wrap().x < need {
+                        ui.end_row();
+                    }
+
+                    // 标签不可选中：否则 Ctrl+A 会把页面上的文字一起选中，
+                    // 出现「跳数」被刷成蓝色高亮这种莫名其妙的画面。
+                    ui.add(
+                        egui::Label::new(RichText::new("跳数").size(12.0).color(p.text_tertiary))
+                            .selectable(false),
+                    )
+                    .on_hover_text(format!(
+                        "最大跳数 {MAX_HOPS_MIN}–{MAX_HOPS_MAX}，失焦或回车生效"
+                    ));
+                    let hops_field =
+                        ui.add_enabled(!running, num_field(&mut self.max_hops_buf, "30"));
+                    // 只认 lost_focus：单行 TextEdit 收到回车会自己 surrender_focus，
+                    // 同一帧 lost_focus 已为真。这里绝不参与 submit 判定，
+                    // 否则在参数框里按回车就会启动追踪。
+                    if hops_field.lost_focus() {
+                        sync_num_field(&mut self.max_hops_buf, &mut self.max_hops, parse_max_hops);
+                        // 归一发生在 TextEdit 已经绘制之后，得再要一帧才能把
+                        // 规范数字画出来，否则输入框会停在 "abc" 这种非法值上。
+                        ui.ctx().request_repaint();
+                    }
+
+                    ui.add(
+                        egui::Label::new(RichText::new("静默").size(12.0).color(p.text_tertiary))
+                            .selectable(false),
+                    )
+                    .on_hover_text(format!(
+                        "连续 {MAX_SILENT_MIN}–{MAX_SILENT_MAX} 跳无应答即停止"
+                    ));
+                    let silent_field =
+                        ui.add_enabled(!running, num_field(&mut self.max_silent_buf, "6"));
+                    if silent_field.lost_focus() {
+                        sync_num_field(
+                            &mut self.max_silent_buf,
+                            &mut self.max_silent,
+                            parse_max_silent,
+                        );
+                        ui.ctx().request_repaint();
+                    }
+
                     // 右侧：太阳/月亮主题滑块
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -555,7 +692,11 @@ impl App {
         let is_admin = self.is_admin;
         let proto = self.proto;
         let tone = self.tone();
-        let max_hops = self.last_cfg.as_ref().map(|c| c.max_hops).unwrap_or(30);
+        let max_hops = self
+            .last_cfg
+            .as_ref()
+            .map(|c| c.max_hops)
+            .unwrap_or(self.max_hops);
         let can_copy = self.report_text().is_some();
         let copied = self
             .copied_at
@@ -752,5 +893,84 @@ impl eframe::App for App {
         self.toolbar(ctx);
         self.status_bar(ctx);
         self.table(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 输超范围就夹到边界，缓冲也重写成规范数字。
+    #[test]
+    fn sync_clamps_out_of_range() {
+        let mut buf = "999".to_string();
+        let mut v = 30u8;
+        sync_num_field(&mut buf, &mut v, parse_max_hops);
+        assert_eq!(v, MAX_HOPS_MAX, "999 应夹到上界");
+        assert_eq!(buf, "64");
+    }
+
+    /// 非数字保留上一次的合法值——注意是"上一次"，不是默认值。
+    #[test]
+    fn sync_reverts_junk() {
+        let mut buf = "abc".to_string();
+        let mut v = 40u8;
+        sync_num_field(&mut buf, &mut v, parse_max_hops);
+        assert_eq!(v, 40, "非法输入必须保留旧值而不是回默认 30");
+        assert_eq!(buf, "40");
+    }
+
+    #[test]
+    fn sync_reverts_empty() {
+        let mut buf = String::new();
+        let mut v = 6u8;
+        sync_num_field(&mut buf, &mut v, parse_max_silent);
+        assert_eq!((v, buf.as_str()), (6, "6"));
+    }
+
+    #[test]
+    fn sync_clamps_zero_to_min() {
+        let mut buf = "0".to_string();
+        let mut v = 6u8;
+        sync_num_field(&mut buf, &mut v, parse_max_silent);
+        assert_eq!((v, buf.as_str()), (MAX_SILENT_MIN, "1"));
+    }
+
+    #[test]
+    fn commit_rejects_junk() {
+        let err = parse_params("abc", "6").unwrap_err();
+        assert!(err.contains("1–64"), "提示应带上范围：{err}");
+        let err = parse_params("30", "abc").unwrap_err();
+        assert!(err.contains("1–20"), "提示应带上范围：{err}");
+        assert_eq!(parse_params(" 999 ", "100"), Ok((MAX_HOPS_MAX, MAX_SILENT_MAX)));
+    }
+
+    /// 760px 首行预算：内容宽 728 减去目标框 236、端口 76、
+    /// 协议 70（最小）与开始按钮 84，再加 4 处 8px 间距。
+    /// 剩下的必须装得下「间距 + 参数组 + 间距 + 主题开关」，两种 ComboBox 宽度都要过。
+    #[test]
+    fn param_group_fits_default_row() {
+        const CONTENT_760: f32 = 728.0;
+        const FIXED: f32 = 236.0 + 8.0 + 76.0 + 8.0 + 8.0 + 84.0;
+        let need = 8.0 + PARAM_GROUP_W + 8.0 + widgets::SWITCH_W;
+        for combo_w in [70.0_f32, 76.0] {
+            let left = CONTENT_760 - FIXED - combo_w;
+            assert!(
+                need <= left,
+                "ComboBox={combo_w} 时参数组放不下：需要 {need}，只剩 {left}"
+            );
+        }
+    }
+
+    /// 620px 最小窗必须折行，折行判断的阈值就用这条钉住。
+    #[test]
+    fn param_group_requires_break_at_min_width() {
+        const CONTENT_620: f32 = 588.0;
+        const FIXED: f32 = 236.0 + 8.0 + 76.0 + 8.0 + 8.0 + 84.0;
+        let left = CONTENT_620 - FIXED - 70.0;
+        assert!(
+            8.0 + PARAM_GROUP_W + 8.0 + widgets::SWITCH_W > left,
+            "620px 下应该折行，但算出来放得下（剩 {left}）"
+        );
     }
 }

@@ -8,6 +8,41 @@ use std::time::Duration;
 /// 任何真实的中高延迟链路。
 pub const JITTER_FLOOR_MS: f32 = 5.0;
 
+/// 最大跳数的取值范围。
+///
+/// 字段类型是 `u8`，物理上限 255，但界面按 64 收口：公网路径极少超过 30 跳，
+/// 64 已经覆盖异常路由；再放宽只会让误输一个数字的人等上几分钟（255 × 1.2s）。
+/// 范围本身是 `TraceConfig` 字段的语义约束，所以放在 core，GUI 与 CLI 共用同一套。
+pub const MAX_HOPS_MIN: u8 = 1;
+pub const MAX_HOPS_MAX: u8 = 64;
+pub const MAX_HOPS_DEFAULT: u8 = 30;
+
+/// 连续无应答终止阈值的取值范围。
+///
+/// 语义是「连续 N 跳没人应答就停」，所以最小 1；超过 20 基本等于永不提前终止，
+/// 那样黑洞路径要一路探到 max_hops，反而失去了这条捷径的意义。
+pub const MAX_SILENT_MIN: u8 = 1;
+pub const MAX_SILENT_MAX: u8 = 20;
+pub const MAX_SILENT_DEFAULT: u8 = 6;
+
+pub fn clamp_max_hops(v: u32) -> u8 {
+    v.clamp(MAX_HOPS_MIN as u32, MAX_HOPS_MAX as u32) as u8
+}
+
+pub fn clamp_max_silent(v: u32) -> u8 {
+    v.clamp(MAX_SILENT_MIN as u32, MAX_SILENT_MAX as u32) as u8
+}
+
+/// 解析用户输入或命令行数字：纯数字则夹紧到合法范围，非数字返回 `None`
+/// （调用方据此保留上一个合法值）。超出 `u32` 的长数字也返回 `None`。
+pub fn parse_max_hops(s: &str) -> Option<u8> {
+    s.trim().parse::<u32>().ok().map(clamp_max_hops)
+}
+
+pub fn parse_max_silent(s: &str) -> Option<u8> {
+    s.trim().parse::<u32>().ok().map(clamp_max_silent)
+}
+
 /// 探测协议。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
@@ -70,13 +105,13 @@ impl TraceConfig {
             target,
             protocol,
             port,
-            max_hops: 30,
+            max_hops: MAX_HOPS_DEFAULT,
             probes_per_hop: 3,
             probe_timeout: match protocol {
                 Protocol::Tcp => Duration::from_millis(1200),
                 _ => Duration::from_millis(1500),
             },
-            max_consecutive_silent: 6,
+            max_consecutive_silent: MAX_SILENT_DEFAULT,
         }
     }
 
@@ -349,5 +384,66 @@ mod tests {
     fn jitter_label_formats() {
         assert_eq!(hop(&[Some(10.0), Some(12.0), Some(14.0)]).jitter_label(), "16.7%");
         assert_eq!(hop(&[Some(10.0), None, None]).jitter_label(), "—");
+    }
+
+    #[test]
+    fn clamp_max_hops_bounds() {
+        for (raw, want) in [
+            (0, 1),
+            (1, 1),
+            (30, 30),
+            (64, 64),
+            (65, 64),
+            (999, 64),
+            (u32::MAX, 64),
+        ] {
+            assert_eq!(clamp_max_hops(raw), want, "clamp_max_hops({raw})");
+        }
+    }
+
+    #[test]
+    fn clamp_max_silent_bounds() {
+        for (raw, want) in [(0, 1), (1, 1), (6, 6), (20, 20), (21, 20), (999, 20)] {
+            assert_eq!(clamp_max_silent(raw), want, "clamp_max_silent({raw})");
+        }
+    }
+
+    /// 输入框里敲什么都要有个确定的结果：数字就夹紧，其余交给调用方回退旧值。
+    #[test]
+    fn parse_max_hops_accepts_and_clamps() {
+        for (raw, want) in [
+            ("30", 30),
+            (" 30 ", 30),
+            ("0", 1),
+            ("64", 64),
+            ("999", 64),
+        ] {
+            assert_eq!(parse_max_hops(raw), Some(want), "parse_max_hops({raw:?})");
+        }
+    }
+
+    #[test]
+    fn parse_max_hops_rejects_junk() {
+        for raw in ["", "  ", "abc", "12.5", "-1", "1e3"] {
+            assert_eq!(parse_max_hops(raw), None, "parse_max_hops({raw:?}) 应拒绝");
+        }
+    }
+
+    #[test]
+    fn parse_max_silent_accepts_and_clamps() {
+        for (raw, want) in [("6", 6), ("0", 1), ("100", 20)] {
+            assert_eq!(parse_max_silent(raw), Some(want), "parse_max_silent({raw:?})");
+        }
+        for raw in ["", "x", "20.0"] {
+            assert_eq!(parse_max_silent(raw), None, "parse_max_silent({raw:?}) 应拒绝");
+        }
+    }
+
+    /// 默认值只能有一个来源，否则界面显示 30、引擎跑 32 这种偏差迟早出现。
+    #[test]
+    fn defaults_match_config() {
+        let c = TraceConfig::new("example.com", Ipv4Addr::LOCALHOST, Protocol::Tcp);
+        assert_eq!(c.max_hops, MAX_HOPS_DEFAULT);
+        assert_eq!(c.max_consecutive_silent, MAX_SILENT_DEFAULT);
     }
 }

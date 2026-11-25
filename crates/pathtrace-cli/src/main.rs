@@ -5,7 +5,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use pathtrace_core::engine::{run_trace, CancelToken};
-use pathtrace_core::model::{HopResult, ProbeStatus, Protocol, TraceConfig, TraceEvent};
+use pathtrace_core::model::{
+    clamp_max_hops, clamp_max_silent, HopResult, ProbeStatus, Protocol, TraceConfig, TraceEvent,
+    MAX_HOPS_DEFAULT, MAX_HOPS_MAX, MAX_HOPS_MIN, MAX_SILENT_DEFAULT, MAX_SILENT_MAX,
+    MAX_SILENT_MIN,
+};
 use pathtrace_core::portprobe::test_port;
 use pathtrace_core::report::{conclusion, format_hop_line, render_report};
 use pathtrace_core::util;
@@ -50,11 +54,29 @@ fn usage() {
          选项：\n\
          \x20 -p, --proto <tcp|udp|icmp>   探测协议（默认 tcp）\n\
          \x20 -P, --port <端口>            目的端口（TCP 默认 443，UDP 默认 33434 起）\n\
-         \x20 -m, --max-hops <跳数>        最大跳数（默认 30）\n\
+         \x20 -m, --max-hops <跳数>        最大跳数（默认 {MAX_HOPS_DEFAULT}，{MAX_HOPS_MIN}-{MAX_HOPS_MAX}）\n\
          \x20 -t, --timeout <毫秒>         单探测超时（默认按协议）\n\
-         \x20 -n, --probes <次数>          每跳探测次数（默认 3）",
+         \x20 -n, --probes <次数>          每跳探测次数（默认 3）\n\
+         \x20 --max-silent <跳数>          连续无应答即停止的阈值（默认 {MAX_SILENT_DEFAULT}，{MAX_SILENT_MIN}-{MAX_SILENT_MAX}）",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// 解析跳数类参数：数字则夹紧到合法范围（越界时提示一句并按边界值跑），
+/// 非数字返回 `None` 并打印原因。范围与 GUI 共用 core 里的常量。
+fn clamped_param(raw: &str, clamp: fn(u32) -> u8, min: u8, max: u8, what: &str) -> Option<u8> {
+    let v: u32 = match raw.trim().parse() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("{what}无效：{raw}（需 {min}-{max} 之间的整数）");
+            return None;
+        }
+    };
+    let got = clamp(v);
+    if got as u32 != v {
+        eprintln!("{what} {v} 超出 {min}-{max}，按 {got} 处理");
+    }
+    Some(got)
 }
 
 struct Opts {
@@ -73,11 +95,11 @@ fn parse_opts(args: &[String], default_proto: Protocol) -> Result<Opts, ()> {
         host: String::new(),
         proto: default_proto,
         port: 0,
-        max_hops: 30,
+        max_hops: MAX_HOPS_DEFAULT,
         probes: 3,
         timeout: None,
         save: None,
-        max_silent: 6,
+        max_silent: MAX_SILENT_DEFAULT,
     };
     let mut i = 0;
     while i < args.len() {
@@ -98,9 +120,17 @@ fn parse_opts(args: &[String], default_proto: Protocol) -> Result<Opts, ()> {
             }
             "-m" | "--max-hops" => {
                 i += 1;
-                opts.max_hops = args.get(i).and_then(|v| v.parse().ok()).ok_or_else(|| {
+                let raw = args.get(i).ok_or_else(|| {
                     eprintln!("最大跳数无效");
                 })?;
+                opts.max_hops = clamped_param(
+                    raw,
+                    clamp_max_hops,
+                    MAX_HOPS_MIN,
+                    MAX_HOPS_MAX,
+                    "最大跳数",
+                )
+                .ok_or(())?;
             }
             "-n" | "--probes" => {
                 i += 1;
@@ -121,7 +151,20 @@ fn parse_opts(args: &[String], default_proto: Protocol) -> Result<Opts, ()> {
             }
             "--max-silent" => {
                 i += 1;
-                opts.max_silent = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(6);
+                // 这一项历史上就是「非法值静默回落默认」，为了不改变脚本的退出码，
+                // 现在只在回落的同时把原因打到 stderr。
+                opts.max_silent = args
+                    .get(i)
+                    .and_then(|raw| {
+                        clamped_param(
+                            raw,
+                            clamp_max_silent,
+                            MAX_SILENT_MIN,
+                            MAX_SILENT_MAX,
+                            "静默跳数",
+                        )
+                    })
+                    .unwrap_or(MAX_SILENT_DEFAULT);
             }
             _ => {
                 if opts.host.is_empty() {

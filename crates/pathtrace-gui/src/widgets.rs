@@ -431,7 +431,9 @@ fn draw_moon(painter: &egui::Painter, c: Pos2, color: Color32, cutout: Color32) 
 }
 
 /// 主题开关的视觉尺寸。
-const SWITCH_W: f32 = 60.0;
+///
+/// 宽度对外可见：工具栏要在折行前判断「参数组 + 开关」是否放得下。
+pub(crate) const SWITCH_W: f32 = 60.0;
 const SWITCH_H: f32 = 30.0;
 /// 滑块与轨道内缘的留白。
 const SWITCH_INSET: f32 = 3.0;
