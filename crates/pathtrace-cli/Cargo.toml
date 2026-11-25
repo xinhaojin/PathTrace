@@ -1,0 +1,8 @@
+[package]
+name = "pathtrace-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pathtrace-core = { path = "../pathtrace-core" }

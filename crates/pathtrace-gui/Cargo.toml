@@ -1,0 +1,16 @@
+[package]
+name = "pathtrace-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { version = "0.31", features = ["glow", "wgpu"] }
+pathtrace-core = { path = "../pathtrace-core" }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[[bin]]
+name = "pathtrace"
+path = "src/main.rs"

@@ -1,0 +1,210 @@
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+/// 探测协议。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Tcp => "TCP",
+            Protocol::Udp => "UDP",
+            Protocol::Icmp => "ICMP",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Some(Protocol::Tcp),
+            "udp" => Some(Protocol::Udp),
+            "icmp" | "ping" => Some(Protocol::Icmp),
+            _ => None,
+        }
+    }
+
+    /// 该协议是否需要原始套接字（管理员权限）。
+    pub fn needs_raw_socket(self) -> bool {
+        !matches!(self, Protocol::Icmp)
+    }
+}
+
+/// 一次追踪的参数。
+#[derive(Clone, Debug)]
+pub struct TraceConfig {
+    /// 用户原始输入（用于显示）。
+    pub host: String,
+    /// 解析后的目标 IPv4 地址。
+    pub target: Ipv4Addr,
+    pub protocol: Protocol,
+    /// TCP/UDP 目的端口；ICMP 忽略。
+    pub port: u16,
+    pub max_hops: u8,
+    pub probes_per_hop: u8,
+    /// 单跳探测的等待上限。
+    pub probe_timeout: Duration,
+    /// 连续多少跳无应答后提前终止（避免在黑洞路径上耗尽最大跳数）。
+    pub max_consecutive_silent: u8,
+}
+
+impl TraceConfig {
+    pub fn new(host: impl Into<String>, target: Ipv4Addr, protocol: Protocol) -> Self {
+        let port = match protocol {
+            Protocol::Tcp => 443,
+            Protocol::Udp => 0,
+            Protocol::Icmp => 0,
+        };
+        Self {
+            host: host.into(),
+            target,
+            protocol,
+            port,
+            max_hops: 30,
+            probes_per_hop: 3,
+            probe_timeout: match protocol {
+                Protocol::Tcp => Duration::from_millis(1200),
+                _ => Duration::from_millis(1500),
+            },
+            max_consecutive_silent: 6,
+        }
+    }
+
+    pub fn target_label(&self) -> String {
+        match self.protocol {
+            Protocol::Icmp => self.target.to_string(),
+            _ => format!("{}:{}", self.target, self.effective_port()),
+        }
+    }
+
+    /// UDP 未指定端口时按 classic traceroute 规则编码；TCP 默认 443。
+    pub fn effective_port(&self) -> u16 {
+        match self.protocol {
+            Protocol::Tcp => {
+                if self.port == 0 {
+                    443
+                } else {
+                    self.port
+                }
+            }
+            Protocol::Udp => {
+                if self.port == 0 {
+                    33434
+                } else {
+                    self.port
+                }
+            }
+            Protocol::Icmp => 0,
+        }
+    }
+}
+
+/// 单个探测的结果类别。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProbeStatus {
+    /// ICMP Echo Reply：目标已到达。
+    EchoReply,
+    /// ICMP Time Exceeded：中间路由回应。
+    TimeExceeded,
+    /// TCP 三次握手成功：目标已到达。
+    Connected,
+    /// 目标明确拒绝（TCP RST / UDP 端口不可达）：目标已到达。
+    Refused,
+    /// 网络/主机/协议不可达。
+    Unreachable,
+    /// 无任何应答。
+    Timeout,
+    /// 被用户取消。
+    Cancelled,
+}
+
+impl ProbeStatus {
+    /// 该状态是否意味着探测已经抵达目标本身。
+    pub fn is_target_reply(self) -> bool {
+        matches!(
+            self,
+            ProbeStatus::EchoReply | ProbeStatus::Connected | ProbeStatus::Refused
+        )
+    }
+
+    /// 该状态是否收到了来自网络的应答（用于 Recv 计数）。
+    pub fn has_reply(self) -> bool {
+        !matches!(self, ProbeStatus::Timeout | ProbeStatus::Cancelled)
+    }
+}
+
+/// 单个探测的完整结果。
+#[derive(Clone, Debug)]
+pub struct ProbeResult {
+    pub hop: u8,
+    pub index: u8,
+    pub from: Option<Ipv4Addr>,
+    pub status: ProbeStatus,
+    pub rtt: Option<Duration>,
+    pub note: Option<String>,
+}
+
+impl ProbeResult {
+    pub fn new(hop: u8, index: u8) -> Self {
+        Self {
+            hop,
+            index,
+            from: None,
+            status: ProbeStatus::Timeout,
+            rtt: None,
+            note: None,
+        }
+    }
+}
+
+/// 一跳的汇总结果（对应界面上的一行）。
+#[derive(Clone, Debug)]
+pub struct HopResult {
+    pub hop: u8,
+    pub addr: Option<Ipv4Addr>,
+    pub rtts: Vec<Option<Duration>>,
+    pub statuses: Vec<ProbeStatus>,
+    pub sent: u32,
+    pub recv: u32,
+    pub avg_ms: Option<f32>,
+    /// 该跳即为目标主机。
+    pub reached_target: bool,
+    /// 每个探测的诊断信息（错误原因等），用于 CLI/日志排查。
+    pub notes: Vec<Option<String>>,
+}
+
+impl HopResult {
+    pub fn recv_label(&self) -> String {
+        format!("{}/{}", self.recv, self.sent)
+    }
+
+    pub fn avg_label(&self) -> String {
+        match self.avg_ms {
+            Some(v) => format!("{:.2}", v),
+            None => "*".to_string(),
+        }
+    }
+}
+
+/// 一次追踪的最终结论。
+#[derive(Clone, Debug)]
+pub struct TraceSummary {
+    pub hops: Vec<HopResult>,
+    pub target_reached: bool,
+    /// 最后一个有应答的跳 (ttl, addr)。
+    pub last_responder: Option<(u8, Ipv4Addr)>,
+    pub cancelled: bool,
+    pub responsive_hops: usize,
+    /// 收包后端（"WinDivert" / "原始套接字"），ICMP 协议为空。
+    pub capture_backend: String,
+}
+
+/// 追踪过程中回传的事件。
+#[derive(Clone, Debug)]
+pub enum TraceEvent {
+    /// 一跳完成（界面刷新一行）。
+    Hop(HopResult),
+}

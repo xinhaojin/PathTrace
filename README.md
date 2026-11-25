@@ -1,0 +1,152 @@
+# PathTrace
+
+Windows 上的极简 traceroute 图形工具。TCP / UDP / ICMP 三种探测，单文件 exe，无外部依赖。
+
+![界面截图](docs/screenshot.png)
+
+---
+
+## 为什么再造一个
+
+| 工具 | 问题 |
+|---|---|
+| `tracert.exe` | 只能 ICMP，且输出是纯文本 |
+| NextTrace / NTrace-core | 功能全家桶：IP 归属地库、AS 拓扑、MTR 模式、七八种输出格式、地图渲染。做一次路径追踪要背上整个 Go 生态和几十 MB 数据 |
+| 各种 traceroute GUI 壳 | 大多只是拼命令行，或者依赖 WinPcap/Npcap 驱动做发包 |
+
+PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些路由器、每一跳多快。** 核心逻辑约 2600 行 Rust，release 版是一个 exe。
+
+不是 NTrace-core 的 fork，是从探测层开始的重写。
+
+---
+
+## 特性
+
+- **三种探测协议**：TCP（默认 443）、UDP（默认 33434 起递增）、ICMP Echo
+- **TCP 探测不需要发包驱动**：普通 socket + `IP_TTL` + 非阻塞 `connect()`，不伪造报文
+- **逐跳并行**：每跳同时发 3 个探测，取平均 RTT
+- **智能终止**：连续 N 跳无应答自动停，不会傻等到 30 跳
+- **端口连通性测试**：追踪结束后自动对目标端口做一次握手判定，区分「通 / 端口关闭 / 被墙 / 不通」
+- **一键复制报告**：纯文本，等宽对齐，直接贴进工单
+- **中文界面**，单文件，双击即用
+
+---
+
+## 使用
+
+双击 `pathtrace.exe`（会弹 UAC，原因见下文），填目标，选协议，点「开始」。
+
+目标可以直接填域名，程序内部做 DNS 解析。
+
+### 命令行（可选）
+
+`pathtrace-cli.exe` 是开发期回归用的，和 GUI 共用同一套探测核心：
+
+```
+pathtrace-cli trace 223.5.5.5                  # TCP 443
+pathtrace-cli trace www.qq.com -p icmp          # ICMP
+pathtrace-cli trace 1.1.1.1 -p udp -P 33434     # UDP 指定起始端口
+pathtrace-cli trace 8.8.8.8 -p tcp -P 53 -n 5   # 每跳 5 次探测
+pathtrace-cli trace 8.8.8.8 -o result.txt       # 结果同时落盘
+pathtrace-cli port-test 223.5.5.5 443           # 只测端口连通性
+```
+
+选项：`-p/--proto` `-P/--port` `-m/--max-hops` `-n/--probes` `-t/--timeout` `--max-silent` `-o/--save`。
+
+---
+
+## 工作原理
+
+### ICMP 探测
+
+走 `IcmpSendEcho`（iphlpapi），通过 `IP_OPTION_INFORMATION.Ttl` 设 TTL。中途路由器 TTL 归零后回 ICMP Time Exceeded，`IcmpSendEcho` 返回状态码 `IP_TTL_EXPIRED_TRANSIT (11013)`，从返回的 ICMP 报文里取源地址就是那一跳的 IP。这条路 `tracert.exe` 也在走，**不需要管理员**。
+
+### TCP / UDP 探测
+
+这是 Windows 上最容易踩坑的地方，有三道坎：
+
+**第一道**：微软文档明确禁止通过 `SOCK_RAW` 发送 TCP 报文。所以 Linux 上那种「手工搓一个 SYN 塞进原始套接字」的做法在 Windows 上行不通。
+
+**第二道**：但 `IP_TTL` 是 per-socket 的 IP 层选项，普通 TCP socket 也能设。于是思路是——用**真实**的 `connect()` 发 SYN，把 TTL 设成 1、2、3…，让沿途路由器在 IP 层把包丢掉并回 ICMP Time Exceeded。这个方案不需要伪造任何报文。
+
+**第三道**（也是最坑的）：这个 ICMP 报文是回给「本机某个 TCP 连接」的，Windows 协议栈把它交给传输层处理后就丢掉了，**不会复制给原始套接字**——即使开了 `SIO_RCVALL` 混杂模式也拿不到。实测确认了这一点。
+
+**解法**：用 [WinDivert](https://reqrypt.org/windivert.html) 在**网络层**做旁路抓包（`WINDIVERT_LAYER_NETWORK` + SNIFF 模式），只过滤 `inbound and icmp and (icmp.Type == 3 or icmp.Type == 11)`。抓到之后，从 ICMP 载荷里取出「原始 IP 头 + L4 前 8 字节」，用 `(协议, 源端口)` 匹配到自己刚发出的那个探测——每个探测都绑了唯一源端口，所以能精确对上。
+
+所以准确的说法是：**TCP/UDP 探测本身不需要驱动，但要「看见」中途路由器回的拒绝报文，需要 WinDivert 驱动。**
+
+WinDivert 的 dll 和 sys 被编进 exe，首次运行时释放到 `%LOCALAPPDATA%\PathTrace\windivert-2.2.2\`，之后每次启动零解压。这就是「单文件」的实现方式。
+
+### 判定逻辑
+
+| 收到的报文 | 判定 |
+|---|---|
+| ICMP Echo Reply，源=目标 | 到达目标 |
+| TCP 三次握手成功 | 到达目标（端口通） |
+| TCP RST / `connection refused` | 到达目标（主机在，端口关） |
+| ICMP Time Exceeded | 中途一跳 |
+| ICMP Port Unreachable（UDP） | 到达目标 |
+| ICMP Host / Net Unreachable | 不可达 |
+
+---
+
+## 已知限制
+
+- **只有 IPv4**，不做 IPv6。
+- **需要管理员权限**：安装 WinDivert 内核驱动必需。清单里写死 `requireAdministrator`，双击就弹 UAC。
+- **很多 ISP 和企业网络不回中途路由器的 ICMP**。这种情况下换任何工具都只看得见第 1 跳（可以拿系统 `tracert` 对照验证，结果一样）。PathTrace 碰到这种情况会明确写出「路径在第 N 跳之后中断」，不会伪装成成功。
+- **部分杀毒软件会对 WinDivert 报警**。它确实是内核驱动 + 网络旁路，行为特征和抓包工具一致，被启发式规则命中很正常，加白即可。驱动本身有数字签名。
+- 仅支持 Windows 10 / 11 x64。
+
+---
+
+## 构建
+
+需要 Rust stable + MSVC 工具链。
+
+```bash
+cargo build --release -p pathtrace-gui   # -> target/release/pathtrace.exe
+cargo build --release -p pathtrace-cli   # -> target/release/pathtrace-cli.exe
+```
+
+发布配置：静态 CRT（`+crt-static`）、`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`、`opt-level = "z"`。产物不依赖 VCRUNTIME140.dll，拷到干净机器上直接能跑。
+
+当前产物：
+
+| 文件 | 体积 | 说明 |
+|---|---|---|
+| `pathtrace.exe` | 6.6 MB | GUI，含内嵌的 WinDivert |
+| `pathtrace-cli.exe` | 0.5 MB | 命令行 |
+
+`dist/` 目录是给分发出的拷贝（已在 `.gitignore` 里排除）。
+
+> 注：release 用 `panic = "unwind"` 而不是 `abort`。收包线程和逐跳探测线程都是独立 spawn 的，abort 会让任意一个线程的 panic 直接终结整个进程，`join()` 的兜底也就失效了。代价约 1.7 MB，值得。
+
+
+### 目录结构
+
+```
+crates/
+  pathtrace-core/     探测核心，无 GUI 依赖
+    model.rs          配置 / 结果 / 状态类型
+    engine.rs         逐跳调度、并行探测、事件回调
+    icmp.rs           ICMP Echo 探测
+    tcp.rs            TCP SYN 探测（IP_TTL + 非阻塞 connect）
+    udp.rs            UDP 探测
+    icmp_listener.rs  原始套接字 / WinDivert 旁路收包 + 端口匹配
+    windivert.rs      WinDivert 最小 FFI（动态加载，不静态链接）
+    assets.rs         内嵌 WinDivert 资源的运行时释放
+    portprobe.rs      端口连通性判定
+    report.rs         文本报告渲染
+    diag.rs           原始套接字能力自检
+  pathtrace-cli/      命令行，调试与回归用
+  pathtrace-gui/      egui 界面，约 550 行
+```
+
+---
+
+## 许可
+
+本项目代码 MIT。
+
+捆绑的 WinDivert 采用 LGPLv3 / GPLv2 双许可（本项目按 **LGPLv3** 使用），dll 与驱动**未做任何修改**，以独立文件形式在运行时释放并动态加载。许可证全文见 `crates/pathtrace-core/assets/LICENSE-WinDivert.txt`。
