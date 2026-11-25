@@ -36,6 +36,10 @@ PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些�
 
 双击 `pathtrace.exe`（会弹 UAC，原因见下文），填目标，选协议，点「开始」。
 
+exe 是 **windows 子系统**，启动后只有界面窗口，不会附带控制台黑框；致命错误（比如 OpenGL / DX12 / Vulkan 全挂）改用系统对话框提示，不会再出现「双击了但什么都没发生」。
+
+管理员权限走双层保障：应用清单里写死 `requireAdministrator`，进程创建时即提权；万一被某些启动器绕过清单，程序启动时还会自己用 `runas` 重新拉起自己（用户拒绝 UAC 则继续以当前权限运行，只是 TCP/UDP 探测会受限）。
+
 目标可以直接填域名，程序内部做 DNS 解析。
 
 ### 命令行（可选）
@@ -121,6 +125,8 @@ cargo build --release -p pathtrace-cli   # -> target/release/pathtrace-cli.exe
 `dist/` 目录是给分发出的拷贝（已在 `.gitignore` 里排除）。
 
 > 注：release 用 `panic = "unwind"` 而不是 `abort`。收包线程和逐跳探测线程都是独立 spawn 的，abort 会让任意一个线程的 panic 直接终结整个进程，`join()` 的兜底也就失效了。代价约 1.7 MB，值得。
+
+> 调试构建（`cargo build`）故意保留控制台子系统，方便看日志和 panic 信息；只有 release 是纯窗口。调试时若不想被 UAC 阻塞，可设环境变量 `PATHTRACE_NO_ELEVATE=1` 跳过主动提权（清单提权仍会生效）。
 
 
 ### 目录结构

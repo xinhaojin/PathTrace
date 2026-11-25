@@ -1,13 +1,28 @@
 //! PathTrace GUI 主程序。
 
+// 发布版用 windows 子系统：双击后只有窗口，不会附带一个控制台黑框。
+// debug 版保留控制台，方便看日志和处理 panic。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod font;
 #[cfg(debug_assertions)]
 mod shot;
 
 use eframe::egui;
+use pathtrace_core::util;
 
 fn main() -> eframe::Result<()> {
+    // 清单已声明 requireAdministrator，正常双击就是提权的。
+    // 这里再兜一层，防止被绕过清单的方式拉起后缺权限。
+    // PATHTRACE_NO_ELEVATE 是调试开关（构建自查时用来避免 UAC 阻塞）。
+    if !util::is_elevated()
+        && std::env::var_os("PATHTRACE_NO_ELEVATE").is_none()
+        && util::relaunch_as_admin()
+    {
+        return Ok(());
+    }
+
     // 渲染后端降级链：OpenGL 失败 → wgpu(DX12/Vulkan)，覆盖老显卡与远程桌面场景
     let mut last_err = None;
     for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
@@ -28,5 +43,12 @@ fn main() -> eframe::Result<()> {
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.expect("没有可用的渲染后端"))
+
+    // 两个后端都起不来。没有控制台，stderr 没人看得见，必须弹窗。
+    let err = last_err.expect("渲染后端列表为空");
+    util::show_error_message(
+        "PathTrace 启动失败",
+        &format!("没有可用的图形渲染后端（OpenGL / DX12 / Vulkan 均失败）。\n\n{err}"),
+    );
+    Err(err)
 }

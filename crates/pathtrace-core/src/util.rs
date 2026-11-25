@@ -74,6 +74,59 @@ pub fn is_elevated() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
+/// 以管理员权限重新启动当前可执行文件（弹 UAC）。
+///
+/// 应用清单里已经声明了 `requireAdministrator`，正常情况下进程一启动就是提权的；
+/// 这里是兜底：万一被以「绕过清单」的方式拉起（某些启动器 / 兼容层会这么干），
+/// 至少不会退化成「只有 ICMP 能用、TCP/UDP 报权限错误」这种费解的状态。
+///
+/// 返回 `true` 表示提权进程已成功拉起，调用方**应当立刻退出**；
+/// 返回 `false` 表示用户拒绝了 UAC 或系统阻止，调用方可以继续以当前权限运行。
+pub fn relaunch_as_admin() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut path: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    path.push(0);
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+
+    // ShellExecuteW 返回值 > 32 表示成功（<= 32 是历史遗留的错误码）。
+    let ret = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    ret as isize > 32
+}
+
+/// 弹一个系统错误对话框。
+///
+/// GUI 版是 windows 子系统（没有控制台），致命错误如果只往 stderr 写，
+/// 用户看到的就是「双击了，什么都没发生」。
+pub fn show_error_message(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK,
+    };
+
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 /// 本地时间字符串：`2026-11-25 10:43:39`。
 pub fn now_local_string() -> String {
     let mut st = unsafe { std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>() };
