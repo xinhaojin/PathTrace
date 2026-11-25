@@ -1,6 +1,13 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+/// 抖动计算时用作分母地板的平均 RTT（ms）。
+///
+/// 1ms 量级的链路上，0.3ms 的固有测量噪声除以 1ms 会得出 15% 的"抖动"，
+/// 实际上这个波动完全无感。把分母抬到 5ms 可压掉这段噪声，同时不影响
+/// 任何真实的中高延迟链路。
+pub const JITTER_FLOOR_MS: f32 = 5.0;
+
 /// 探测协议。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
@@ -187,6 +194,55 @@ impl HopResult {
             None => "*".to_string(),
         }
     }
+
+    /// 相对抖动：RTT 的样本标准差 / max(平均值, [`JITTER_FLOOR_MS`])，单位 %。
+    ///
+    /// 用变异系数而不是方差，是因为方差单位是 ms²，无法解读；也不用极差，
+    /// 因为三次探测里一个离群值就能把它带偏，而且极差随延迟放大——跨洋跳
+    /// 差 10ms 属正常，局域网跳差 10ms 已是异常，两者不该用同一个标尺。
+    ///
+    /// 分母设 5ms 地板：局域网 1ms 量级的测量噪声若直接做分母，0.3ms 的
+    /// 正常浮动会被算成 15%，全是红色就失去意义了。
+    ///
+    /// 有效样本不足 2 个、或均值为 0 时返回 `None`。
+    pub fn jitter_pct(&self) -> Option<f32> {
+        let vals: Vec<f64> = self
+            .rtts
+            .iter()
+            .flatten()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+
+        let n = vals.len();
+        if n < 2 {
+            return None;
+        }
+
+        let nf = n as f64;
+        let sum: f64 = vals.iter().sum();
+        let mean = sum / nf;
+        if mean <= 0.0 {
+            return None;
+        }
+
+        // 样本方差（贝塞尔校正，n−1）。max(0.0) 兜住浮点抵消产生的负值。
+        let sumsq: f64 = vals.iter().map(|v| v * v).sum();
+        let var = ((sumsq - sum * sum / nf) / (nf - 1.0)).max(0.0);
+        let sd = var.sqrt();
+
+        let denom = mean.max(f64::from(JITTER_FLOOR_MS));
+        let cv = sd / denom * 100.0;
+        cv.is_finite().then_some(cv as f32)
+    }
+
+    /// 抖动列显示文案：有效样本不足时显示 `—`。
+    pub fn jitter_label(&self) -> String {
+        match self.jitter_pct() {
+            Some(v) => format!("{v:.1}%"),
+            None => "—".to_string(),
+        }
+    }
 }
 
 /// 一次追踪的最终结论。
@@ -205,4 +261,93 @@ pub struct TraceSummary {
 pub enum TraceEvent {
     /// 一跳完成（界面刷新一行）。
     Hop(HopResult),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 按毫秒构造一跳，`None` 表示该次探测超时。
+    fn hop(rtts: &[Option<f64>]) -> HopResult {
+        let rtts: Vec<Option<Duration>> = rtts
+            .iter()
+            .map(|v| v.map(|ms| Duration::from_secs_f64(ms / 1000.0)))
+            .collect();
+        let recv = rtts.iter().filter(|r| r.is_some()).count() as u32;
+        HopResult {
+            hop: 1,
+            addr: None,
+            sent: rtts.len() as u32,
+            rtts,
+            statuses: Vec::new(),
+            recv,
+            avg_ms: None,
+            reached_target: false,
+            notes: Vec::new(),
+        }
+    }
+
+    fn assert_cv(rtts: &[Option<f64>], want: f32) {
+        let got = hop(rtts).jitter_pct().expect("应能算出抖动值");
+        assert!(
+            (got - want).abs() < 0.05,
+            "{rtts:?} 得到 {got:.2}%，期望 {want:.2}%"
+        );
+    }
+
+    #[test]
+    fn jitter_zero_for_three_identical() {
+        assert_cv(&[Some(10.0), Some(10.0), Some(10.0)], 0.0);
+    }
+
+    #[test]
+    fn jitter_two_samples() {
+        // 均值 15，样本标准差 7.071 → 47.14%
+        assert_cv(&[Some(10.0), Some(20.0)], 47.14);
+    }
+
+    #[test]
+    fn jitter_three_samples() {
+        // 均值 13.33，样本标准差 5.774 → 43.30%
+        assert_cv(&[Some(10.0), Some(10.0), Some(20.0)], 43.30);
+    }
+
+    #[test]
+    fn jitter_floors_denominator_on_low_rtt() {
+        // 均值 1.03、标准差 0.153：不设地板会算成 14.8%（一片红），
+        // 除以 5ms 地板后是 3.06%，符合"这条链路很稳"的实际观感。
+        assert_cv(&[Some(1.0), Some(1.2), Some(0.9)], 3.06);
+    }
+
+    #[test]
+    fn jitter_severe() {
+        assert_cv(&[Some(30.0), Some(180.0), Some(40.0)], 100.64);
+    }
+
+    #[test]
+    fn jitter_needs_two_samples() {
+        assert_eq!(hop(&[Some(10.0)]).jitter_pct(), None);
+    }
+
+    #[test]
+    fn jitter_ignores_timeouts() {
+        // 只有 1 个有效样本 → 无法定义抖动，即使 sent 是 3
+        assert_eq!(hop(&[Some(10.0), None, None]).jitter_pct(), None);
+    }
+
+    #[test]
+    fn jitter_all_timeouts_is_none() {
+        assert_eq!(hop(&[None, None, None]).jitter_pct(), None);
+    }
+
+    #[test]
+    fn jitter_zero_mean_is_none() {
+        assert_eq!(hop(&[Some(0.0), Some(0.0)]).jitter_pct(), None);
+    }
+
+    #[test]
+    fn jitter_label_formats() {
+        assert_eq!(hop(&[Some(10.0), Some(12.0), Some(14.0)]).jitter_label(), "16.7%");
+        assert_eq!(hop(&[Some(10.0), None, None]).jitter_label(), "—");
+    }
 }

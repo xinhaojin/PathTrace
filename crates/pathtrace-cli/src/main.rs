@@ -203,14 +203,13 @@ fn emit_trace(
     save: Option<&str>,
 ) -> Result<(), ()> {
     println!(
-        "{} {}  协议 {}  端口 {}  超时 {}ms",
-        "目标",
+        "目标 {}  协议 {}  端口 {}  超时 {}ms",
         cfg.target,
         cfg.protocol.as_str(),
         cfg.effective_port(),
         cfg.probe_timeout.as_millis()
     );
-    println!("{:>3}  {:<20}  {:>7}  {}", "Hop", "IP", "Avg(ms)", "Recv");
+    println!("{:>3}  {:<20}  {:>7}  Recv", "Hop", "IP", "Avg(ms)");
 
     let cancel = CancelToken::new();
     let mut stdout = std::io::stdout();

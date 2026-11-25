@@ -131,9 +131,7 @@ fn bind_tcp(ttl: u8) -> io::Result<(Socket, u16)> {
     for _ in 0..16 {
         let sport = util::next_source_port();
         let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(SockProtocol::TCP))?;
-        if let Err(e) = sock.set_ttl_v4(ttl as u32) {
-            return Err(e);
-        }
+        sock.set_ttl_v4(ttl as u32)?;
         match sock.bind(&util::bind_all(sport).into()) {
             Ok(()) => {
                 sock.set_nonblocking(true)?;

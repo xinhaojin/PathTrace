@@ -29,10 +29,22 @@ fn main() -> eframe::Result<()> {
     // 渲染后端降级链：OpenGL 失败 → wgpu(DX12/Vulkan)，覆盖老显卡与远程桌面场景
     let mut last_err = None;
     for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
+        // 调试用：PATHTRACE_WINDOW="620x520" 覆盖初始窗口尺寸，验证窄窗布局
+        #[cfg(debug_assertions)]
+        let size = std::env::var("PATHTRACE_WINDOW")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+            })
+            .unwrap_or([760.0, 720.0]);
+        #[cfg(not(debug_assertions))]
+        let size = [760.0, 720.0];
+
         let options = eframe::NativeOptions {
             renderer,
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([760.0, 720.0])
+                .with_inner_size(size)
                 .with_min_inner_size([620.0, 520.0])
                 .with_title("PathTrace 路径追踪"),
             ..Default::default()

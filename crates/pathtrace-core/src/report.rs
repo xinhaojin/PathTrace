@@ -18,9 +18,9 @@ pub fn render_report(
         _ => format!("目标：{}:{}", cfg.target, cfg.effective_port()),
     };
     out.push_str(&format!(
-        "{:<28}{}\n",
+        "{:<28}协议：{}\n",
         target_line,
-        format!("协议：{}", cfg.protocol.as_str())
+        cfg.protocol.as_str()
     ));
     out.push_str(&format!("时间：{}\n", util::now_local_string()));
     out.push_str(&format!("结果：{}\n", conclusion(cfg, summary, port)));

@@ -62,6 +62,8 @@ pub struct App {
     theme_mode: ThemeMode,
     /// 延迟条比例尺上限（毫秒）。一次追踪内单调递增，避免条形来回缩水。
     scale_max: f32,
+    /// 抖动条比例尺上限（百分比）。同样是单调递增。
+    jitter_max: f32,
     #[cfg(debug_assertions)]
     auto_done: bool,
 }
@@ -98,6 +100,7 @@ impl App {
             copied_at: None,
             theme_mode,
             scale_max: 20.0,
+            jitter_max: 20.0,
             #[cfg(debug_assertions)]
             auto_done: false,
         }
@@ -208,8 +211,14 @@ impl App {
             });
         }
         self.hops = hops;
-        let peak = self.hops.iter().filter_map(|h| h.avg_ms).fold(0.0, f32::max) * 1.35;
+        let peak = self.hops.iter().filter_map(|h| h.avg_ms).fold(0.0, f32::max);
         self.scale_max = scale::nice_ceiling(peak);
+        let peak_jit = self
+            .hops
+            .iter()
+            .filter_map(|h| h.jitter_pct())
+            .fold(0.0, f32::max);
+        self.jitter_max = scale::jitter_ceiling(peak_jit);
         let target: Ipv4Addr = "34.0.224.125".parse().unwrap();
         self.last_cfg = Some(TraceConfig::new("34.0.224.125", target, Protocol::Tcp));
         let last_responder = self
@@ -259,6 +268,7 @@ impl App {
         self.error = None;
         self.copied_at = None;
         self.scale_max = 20.0;
+        self.jitter_max = 20.0;
         self.running = true;
 
         let (tx, rx) = channel();
@@ -351,15 +361,11 @@ impl App {
 
     /// 比例尺只放大不缩小：早期 2ms 的一跳不会因为后面出现 280ms 而反复变化。
     fn observe_scale(&mut self, hop: &HopResult) {
-        let peak = hop
-            .rtts
-            .iter()
-            .flatten()
-            .map(|d| d.as_secs_f32() * 1000.0)
-            .fold(0.0f32, f32::max)
-            .max(hop.avg_ms.unwrap_or(0.0));
-        if peak > 0.0 {
-            self.scale_max = self.scale_max.max(scale::nice_ceiling(peak));
+        if let Some(avg) = hop.avg_ms {
+            self.scale_max = self.scale_max.max(scale::nice_ceiling(avg));
+        }
+        if let Some(cv) = hop.jitter_pct() {
+            self.jitter_max = self.jitter_max.max(scale::jitter_ceiling(cv));
         }
     }
 
@@ -409,16 +415,11 @@ impl App {
         let mut toggle = false;
         let mut pick: Option<Protocol> = None;
         let mut submit = false;
-        let mut copy = false;
-        let mut theme_clicked = false;
+        let mut theme_pick: Option<ThemeMode> = None;
         let running = self.running;
         let proto = self.proto;
-        let can_copy = self.report_text().is_some();
-        let copied = self
-            .copied_at
-            .map(|t| t.elapsed() < Duration::from_secs(2))
-            .unwrap_or(false);
-        let theme_label = format!("主题：{}", self.theme_mode.label());
+        let mode = self.theme_mode;
+        let effective_is_dark = ctx.theme() == egui::Theme::Dark;
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
             left: 16,
@@ -453,14 +454,21 @@ impl App {
                             );
                         });
                     } else {
-                        ui.add_enabled_ui(!running, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.port)
-                                    .hint_text("443")
-                                    .desired_width(56.0)
-                                    .margin(egui::Margin::symmetric(10, 7)),
-                            );
-                        });
+                        // 单行 TextEdit 收到 Enter 会主动 surrender_focus，
+                        // 所以同帧 lost_focus() 为真，和上面目标框同一套判定。
+                        let port = ui
+                            .add_enabled_ui(!running, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.port)
+                                        .hint_text("443")
+                                        .desired_width(56.0)
+                                        .margin(egui::Margin::symmetric(10, 7)),
+                                )
+                            })
+                            .inner;
+                        if port.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
                     }
 
                     egui::ComboBox::from_id_salt("protocol")
@@ -483,36 +491,25 @@ impl App {
                         toggle = true;
                     }
 
-                    // 右侧：主题切换 + 复制结果
+                    // 右侧：太阳/月亮主题滑块
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            if ui
-                                .add(egui::Button::new(
-                                    RichText::new(&theme_label).size(14.0),
-                                ))
-                                .on_hover_text("切换 自动 / 浅色 / 深色")
-                                .clicked()
+                            if let Some(m) =
+                                widgets::theme_switch(ui, &p, mode, effective_is_dark)
                             {
-                                theme_clicked = true;
-                            }
-                            if ui
-                                .add_enabled(can_copy, egui::Button::new("复制结果"))
-                                .clicked()
-                            {
-                                copy = true;
-                            }
-                            if copied {
-                                ui.label(RichText::new("已复制").color(p.ok_text).size(12.0));
+                                theme_pick = Some(m);
                             }
                         },
                     );
                 });
             });
 
-        if theme_clicked {
-            self.theme_mode = self.theme_mode.next();
-            ctx.set_theme(self.theme_mode.preference());
+        if let Some(m) = theme_pick {
+            self.theme_mode = m;
+            ctx.set_theme(m.preference());
+            // set_theme 只改 options，不会自己触发出帧
+            ctx.request_repaint();
         }
         if let Some(new_proto) = pick {
             self.set_proto(new_proto);
@@ -526,12 +523,6 @@ impl App {
         } else if submit && !running {
             self.start();
         }
-        if copy {
-            if let Some(text) = self.report_text() {
-                ctx.copy_text(text);
-                self.copied_at = Some(Instant::now());
-            }
-        }
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -544,6 +535,12 @@ impl App {
         let proto = self.proto;
         let tone = self.tone();
         let max_hops = self.last_cfg.as_ref().map(|c| c.max_hops).unwrap_or(30);
+        let can_copy = self.report_text().is_some();
+        let copied = self
+            .copied_at
+            .map(|t| t.elapsed() < Duration::from_secs(2))
+            .unwrap_or(false);
+        let mut copy = false;
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
             left: 16,
@@ -573,11 +570,33 @@ impl App {
 
                 ui.horizontal(|ui| {
                     widgets::status_dot(ui, color);
-                    ui.label(RichText::new(text).color(color).size(15.0));
 
+                    // 结论比较长时要能截断。右侧按钮+meta 约需 190px，先给它留出来，
+                    // 否则结论一长就把「复制结果」挤出窗口。
+                    let room = (ui.available_width() - 190.0).max(120.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(
+                            egui::Label::new(RichText::new(text).color(color).size(15.0))
+                                .truncate(),
+                        );
+                    });
+
+                    // 右侧：动作区在最右是常规做法
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
+                            let label = if copied { "已复制" } else { "复制结果" };
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .color(if copied { p.ok_text } else { p.text_secondary })
+                                    .size(12.0),
+                            )
+                            .min_size(egui::Vec2::new(72.0, 22.0));
+                            if ui.add_enabled(can_copy, btn).clicked() {
+                                copy = true;
+                            }
+
                             if error.is_none() && conclusion.is_some() {
                                 ui.label(
                                     RichText::new(format!(
@@ -603,6 +622,17 @@ impl App {
                     );
                 }
             });
+
+        if copy {
+            if let Some(text) = self.report_text() {
+                ctx.copy_text(text);
+                self.copied_at = Some(Instant::now());
+            }
+        }
+        // 「已复制」两秒后要自己变回去，不能等下一次鼠标事件才重绘
+        if copied {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn table(&mut self, ctx: &egui::Context) {
@@ -618,6 +648,7 @@ impl App {
             .unwrap_or(false);
         let finished = self.summary.is_some();
         let scale_max = self.scale_max;
+        let jitter_max = self.jitter_max;
         let hops = &self.hops;
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
@@ -645,7 +676,7 @@ impl App {
             widgets::card_frame(&p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.add_space(4.0);
-                widgets::table_header(ui, &p, scale_max, row_w);
+                widgets::table_header(ui, &p, row_w);
                 egui::ScrollArea::vertical()
                     .max_height(viewport_h)
                     .auto_shrink([false, true])
@@ -667,6 +698,7 @@ impl App {
                                 &p,
                                 hop,
                                 scale_max,
+                                jitter_max,
                                 last_responder,
                                 finished,
                                 reached,

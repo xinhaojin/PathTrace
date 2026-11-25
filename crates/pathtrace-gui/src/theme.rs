@@ -19,6 +19,10 @@ pub struct Palette {
     pub border: Color32,
     /// 表格行分隔线、更弱的分隔。
     pub divider: Color32,
+    /// 条形底轨、开关轨道。比 border 略深，否则在白卡片上几乎看不见。
+    pub track: Color32,
+    /// 滚动条滑块。
+    pub scroll: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_tertiary: Color32,
@@ -44,6 +48,8 @@ pub const LIGHT: Palette = Palette {
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     border: Color32::from_rgb(0xE7, 0xEA, 0xEF),
     divider: Color32::from_rgb(0xF1, 0xF3, 0xF6),
+    track: Color32::from_rgb(0xE3, 0xE7, 0xED),
+    scroll: Color32::from_rgb(0xC3, 0xCB, 0xD7),
     text_primary: Color32::from_rgb(0x1D, 0x29, 0x39),
     text_secondary: Color32::from_rgb(0x47, 0x54, 0x67),
     text_tertiary: Color32::from_rgb(0x98, 0xA2, 0xB3),
@@ -64,6 +70,8 @@ pub const DARK: Palette = Palette {
     card: Color32::from_rgb(0x16, 0x1A, 0x20),
     border: Color32::from_rgb(0x24, 0x2B, 0x36),
     divider: Color32::from_rgb(0x1F, 0x24, 0x2E),
+    track: Color32::from_rgb(0x2C, 0x34, 0x40),
+    scroll: Color32::from_rgb(0x44, 0x4F, 0x5F),
     text_primary: Color32::from_rgb(0xF0, 0xF4, 0xFA),
     text_secondary: Color32::from_rgb(0xC2, 0xCB, 0xDA),
     text_tertiary: Color32::from_rgb(0x6E, 0x77, 0x87),
@@ -93,22 +101,6 @@ impl ThemeMode {
             ThemeMode::System => ThemePreference::System,
             ThemeMode::Light => ThemePreference::Light,
             ThemeMode::Dark => ThemePreference::Dark,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeMode::System => "自动",
-            ThemeMode::Light => "浅色",
-            ThemeMode::Dark => "深色",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            ThemeMode::System => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::System,
         }
     }
 
@@ -162,20 +154,20 @@ pub fn apply_palette(style: &mut egui::Style, p: &Palette) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    v.widgets.inactive.bg_fill = p.divider;
+    v.widgets.inactive.bg_fill = p.scroll;
     v.widgets.inactive.weak_bg_fill = p.card;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
     v.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    v.widgets.hovered.bg_fill = p.divider;
+    v.widgets.hovered.bg_fill = p.scroll;
     v.widgets.hovered.weak_bg_fill = p.card;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.text_tertiary);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.hovered.corner_radius = CornerRadius::same(8);
     v.widgets.hovered.expansion = 0.0;
 
-    v.widgets.active.bg_fill = p.divider;
+    v.widgets.active.bg_fill = p.scroll;
     v.widgets.active.weak_bg_fill = p.divider;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
@@ -194,8 +186,10 @@ pub fn apply_palette(style: &mut egui::Style, p: &Palette) {
     style.spacing.interact_size.y = 34.0;
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = false;
-    // 让滚动条从卡片内边缘缩进一点，否则它正好压在卡片右边框上，把描边截断
-    style.spacing.scroll.bar_outer_margin = 4.0;
+    // floating() 默认 foreground_color = true，滑块会取 fg_stroke（深灰）画成一条黑杠。
+    // 关掉它，滑块改用下面的 bg_fill = p.scroll。
+    style.spacing.scroll.foreground_color = false;
+    style.spacing.scroll.bar_outer_margin = 0.0;
 
     apply_typography(style);
 }
