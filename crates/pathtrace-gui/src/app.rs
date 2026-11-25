@@ -9,7 +9,7 @@ use egui::{Color32, RichText};
 use pathtrace_core::engine::{run_trace, CancelToken};
 use pathtrace_core::model::{HopResult, Protocol, TraceConfig, TraceEvent, TraceSummary};
 use pathtrace_core::portprobe::{test_port, PortTestResult};
-use pathtrace_core::report::{conclusion_lines, render_report};
+use pathtrace_core::report::{conclusion, render_report};
 use pathtrace_core::util;
 
 use crate::font;
@@ -206,10 +206,10 @@ impl App {
         }
     }
 
-    fn conclusion(&self) -> Option<(String, String)> {
+    fn conclusion(&self) -> Option<String> {
         let cfg = self.last_cfg.as_ref()?;
         let summary = self.summary.as_ref()?;
-        Some(conclusion_lines(cfg, summary, self.port_result.as_ref()))
+        Some(conclusion(cfg, summary, self.port_result.as_ref()))
     }
 
     fn report_text(&self) -> Option<String> {
@@ -299,11 +299,6 @@ impl App {
         let error = self.error.clone();
         let running = self.running;
         let hops = self.hops.len();
-        let backend = self
-            .summary
-            .as_ref()
-            .map(|s| s.capture_backend.clone())
-            .unwrap_or_default();
         let is_admin = self.is_admin;
         let proto = self.proto;
         let copied = self
@@ -339,31 +334,29 @@ impl App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let mut lines: Vec<(String, Color32)> = Vec::new();
-                if let Some(err) = &error {
-                    lines.push((format!("错误：{err}"), Color32::from_rgb(180, 30, 30)));
-                } else if let Some((l1, l2)) = &conclusion {
+                let (text, color) = if let Some(err) = &error {
+                    (format!("错误：{err}"), Color32::from_rgb(180, 30, 30))
+                } else if let Some(c) = &conclusion {
                     let color = match tone {
                         Tone::Ok => Color32::from_rgb(0, 130, 60),
                         Tone::Warn => Color32::from_rgb(200, 120, 0),
                         Tone::Bad => Color32::from_rgb(180, 30, 30),
                         Tone::Info => ui.visuals().text_color(),
                     };
-                    lines.push((l1.clone(), color));
-                    if l1 != l2 {
-                        lines.push((l2.clone(), color));
-                    }
+                    (c.clone(), color)
                 } else if running {
-                    lines.push((format!("追踪中…（已完成 {hops} 跳）"), ui.visuals().text_color()));
+                    (
+                        format!("追踪中…（已完成 {hops} 跳）"),
+                        ui.visuals().text_color(),
+                    )
                 } else {
-                    lines.push(("输入目标后点击「开始」".to_string(), ui.visuals().weak_text_color()));
-                }
+                    (
+                        "输入目标后点击「开始」".to_string(),
+                        ui.visuals().weak_text_color(),
+                    )
+                };
 
-                ui.vertical(|ui| {
-                    for (text, color) in lines {
-                        ui.label(RichText::new(text).color(color).size(14.0));
-                    }
-                });
+                ui.label(RichText::new(text).color(color).size(14.0));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -382,17 +375,10 @@ impl App {
                 });
             });
 
-            ui.add_space(2.0);
-            let mut info = Vec::new();
-            if !backend.is_empty() {
-                info.push(format!("收包后端：{backend}"));
-            }
             if !is_admin && proto != Protocol::Icmp {
-                info.push("非管理员运行：TCP/UDP 需要管理员权限".to_string());
-            }
-            if !info.is_empty() {
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new(info.join("    "))
+                    RichText::new("非管理员运行：TCP/UDP 需要管理员权限")
                         .color(ui.visuals().weak_text_color())
                         .size(11.0),
                 );

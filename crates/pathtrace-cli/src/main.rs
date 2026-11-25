@@ -7,7 +7,7 @@ use std::time::Duration;
 use pathtrace_core::engine::{run_trace, CancelToken};
 use pathtrace_core::model::{HopResult, ProbeStatus, Protocol, TraceConfig, TraceEvent};
 use pathtrace_core::portprobe::test_port;
-use pathtrace_core::report::{conclusion_lines, format_hop_line, render_report};
+use pathtrace_core::report::{conclusion, format_hop_line, render_report};
 use pathtrace_core::util;
 
 fn main() -> ExitCode {
@@ -252,11 +252,7 @@ fn emit_trace(
     };
 
     println!();
-    let (l1, l2) = conclusion_lines(cfg, &summary, port_result.as_ref());
-    println!("{l1}");
-    if !l2.trim().is_empty() && l2 != l1 {
-        println!("{l2}");
-    }
+    println!("{}", conclusion(cfg, &summary, port_result.as_ref()));
 
     println!("\n--- 报告 ---");
     print!("{}", render_report(cfg, &summary, port_result.as_ref()));

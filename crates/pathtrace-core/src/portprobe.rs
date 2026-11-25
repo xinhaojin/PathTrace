@@ -40,15 +40,15 @@ pub struct PortTestResult {
 }
 
 impl PortTestResult {
-    /// 结论条第一行，例如「通：223.5.5.5:80 端口开放」。
+    /// 端口维度的结论短语，例如「通：223.5.5.5:80 端口开放」。
+    ///
+    /// 只描述端口本身，不掺路径信息——路径中断位置由 `report::conclusion` 追加。
     pub fn conclusion(&self, target: Ipv4Addr, port: u16) -> String {
         match self.verdict {
             PortVerdict::Open => format!("通：{target}:{port} 端口开放"),
-            PortVerdict::Refused => format!("半通：{target}:{port} 主机可达，端口未开放（RST）"),
-            PortVerdict::Timeout => {
-                format!("不通：{target}:{port} 无应答（可能被防火墙丢弃）")
-            }
-            PortVerdict::Unreachable => format!("不通：{target}:{port} 网络或主机不可达"),
+            PortVerdict::Refused => format!("半通：{target}:{port} 端口未开放"),
+            PortVerdict::Timeout => format!("不通：{target}:{port} 无应答"),
+            PortVerdict::Unreachable => format!("不通：{target}:{port} 不可达"),
         }
     }
 }

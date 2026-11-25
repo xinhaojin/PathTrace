@@ -70,10 +70,6 @@ where
     } else {
         None
     };
-    let capture_backend = listener
-        .as_ref()
-        .map(|l| l.backend().label().to_string())
-        .unwrap_or_default();
     let registry = listener.as_ref().map(|l| l.registry());
 
     let mut hops: Vec<HopResult> = Vec::new();
@@ -138,7 +134,6 @@ where
         last_responder,
         cancelled,
         responsive_hops,
-        capture_backend,
     })
 }
 

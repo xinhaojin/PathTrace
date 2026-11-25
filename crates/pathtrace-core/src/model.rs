@@ -198,8 +198,6 @@ pub struct TraceSummary {
     pub last_responder: Option<(u8, Ipv4Addr)>,
     pub cancelled: bool,
     pub responsive_hops: usize,
-    /// 收包后端（"WinDivert" / "原始套接字"），ICMP 协议为空。
-    pub capture_backend: String,
 }
 
 /// 追踪过程中回传的事件。
