@@ -17,6 +17,9 @@ use crate::theme::{Palette, ThemeMode};
 pub const ROW_H: f32 = 36.0;
 /// 表头高度。
 pub const HEADER_H: f32 = 32.0;
+/// 空表内容区高度。取两行，卡片不至于塌成一条细边，也不会为一行字留出
+/// 半屏空白——它要看起来像"一张还没有内容的表"，而不是一条孤零零的标签。
+pub const EMPTY_H: f32 = ROW_H * 2.0;
 
 /// 行右端留白。
 const PAD: f32 = 20.0;
@@ -240,6 +243,22 @@ pub fn table_header(ui: &mut Ui, p: &Palette, width: f32) {
             Pos2::new(rect.right() - PAD, rect.bottom()),
         ],
         Stroke::new(1.0_f32, p.border),
+    );
+}
+
+/// 空表占位：占住固定高度，文字在内容区正中。
+///
+/// 早先是一个左对齐的 `ui.label`，离表头只有 20px、离左边只有 4px，读起来
+/// 像漏排的文字而不是空态。改成居中后，它与表头构成正常的"表头 + 空内容区"
+/// 关系，左右也不再需要额外的缩进。
+pub fn empty_state(ui: &mut Ui, p: &Palette, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, EMPTY_H), Sense::hover());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(13.0),
+        p.text_tertiary,
     );
 }
 

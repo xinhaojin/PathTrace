@@ -670,6 +670,7 @@ impl App {
         let finished = self.summary.is_some();
         let scale_max = self.scale_max;
         let jitter_max = self.jitter_max;
+        let running = self.running;
         let hops = &self.hops;
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
@@ -708,10 +709,14 @@ impl App {
                         // 行自带分隔线，不要再叠 item_spacing，否则行距虚高一截
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if hops.is_empty() {
-                            ui.add_space(20.0);
-                            ui.label(
-                                RichText::new("暂无数据").color(p.text_tertiary).size(14.0),
-                            );
+                            // 空态文案区分"还没开始"与"已经开始但第一跳还没回来"，
+                            // 后者通常只有几百毫秒，但冷启动时足够让人以为界面卡住。
+                            let placeholder = if running {
+                                "正在探测…"
+                            } else {
+                                "还没有追踪结果"
+                            };
+                            widgets::empty_state(ui, &p, row_w, placeholder);
                         }
                         for hop in hops {
                             widgets::hop_row(
