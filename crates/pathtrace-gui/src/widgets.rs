@@ -25,6 +25,9 @@ const BAR_H: f32 = 7.0;
 const IP_W: f32 = 140.0;
 /// 平均延迟数字槽宽（`120.25` 约 54px）。
 const NUM_W: f32 = 56.0;
+/// 表头「平均延迟 (ms)」的估算宽度：4 个 12px 汉字 48px + 空格与 `(ms)` 约 30px。
+/// 它右对齐到 `avg_right`，所以左缘要落在「收包」表头右缘之外。
+const AVG_HEADER_W: f32 = 82.0;
 /// 抖动数字槽宽（`100.6%` 约 40px）。
 const JIT_NUM_W: f32 = 52.0;
 /// 数字与条形之间的间隙。
@@ -55,7 +58,9 @@ pub fn columns(rect: Rect) -> Columns {
     let hop_x = left + 24.0;
     let ip_x = left + 56.0;
     let recv_right = ip_x + IP_W + 52.0;
-    let avg_num_x = recv_right + 16.0;
+    // 表头「平均延迟 (ms)」右对齐到 avg_right，其左缘 = avg_right - AVG_HEADER_W
+    // 必须落在「收包」右缘之外，所以这里的间隙由表头宽度反推，另外再留 8px 呼吸。
+    let avg_num_x = recv_right + (AVG_HEADER_W + 8.0 - NUM_W);
     let avg_right = avg_num_x + NUM_W;
     let avg_bar_x = avg_right + BAR_GAP;
 
@@ -121,6 +126,9 @@ fn row_state(hop: &HopResult, last_responder: Option<u8>, finished: bool, reache
 }
 
 /// 平均延迟条颜色：按绝对阈值取色，跨次追踪可比，与比例尺无关。
+///
+/// 所有行一视同仁——「到达目标」「最后应答跳」不覆盖这个颜色，否则读者会把
+/// 橙条读成"这跳更慢"，而它其实只是"路径在这里断了"。
 fn rtt_color(p: &Palette, avg_ms: f32) -> Color32 {
     if avg_ms < 10.0 {
         p.ok
@@ -214,7 +222,7 @@ pub fn table_header(ui: &mut Ui, p: &Palette, width: f32) {
     painter.text(
         Pos2::new(c.avg_right, y),
         Align2::RIGHT_CENTER,
-        "平均延迟",
+        "平均延迟 (ms)",
         font.clone(),
         p.text_tertiary,
     );
@@ -335,13 +343,10 @@ pub fn hop_row(
     bar_track(painter, p, c.avg_bar);
     match hop.avg_ms {
         Some(avg) => {
-            // 状态色只覆盖平均值条：抖动是质量指标，到达目标与否不改变它。
-            let color = match state {
-                RowState::Reached => p.ok,
-                RowState::LastResponder => p.warn,
-                _ => rtt_color(p, avg),
-            };
-            bar_fill(painter, c.avg_bar, scale::frac(avg, rtt_scale), color);
+            // 条色只表达延迟档位。「到达目标 / 最后应答跳」是「发生了什么」，
+            // 不是「有多慢」，用行底色 + 左侧竖条 + 文字色表达就够了；一旦让状态
+            // 覆盖条色，就会出现「橙条比蓝条短」这种颜色与长度互相打架的读法。
+            bar_fill(painter, c.avg_bar, scale::frac(avg, rtt_scale), rtt_color(p, avg));
         }
         None => bar_dashed(painter, p, c.avg_bar),
     }
@@ -400,93 +405,129 @@ fn draw_sun(painter: &egui::Painter, c: Pos2, color: Color32) {
 ///
 /// 不能用多边形填充来近似月牙——epaint 的 `PathShape` 只对凸多边形做扇形
 /// 三角化，凹的月牙会被填成实心圆。挖洞法的代价是挖洞色必须精确等于该
-/// 图标正下方的底色，所以调用方要传对（在滑块上是 `card`，在轨道上是
-/// `divider`）。
+/// 图标正下方的底色：画在轨道上传 `p.track`，画在滑块上传滑块填充色。
 fn draw_moon(painter: &egui::Painter, c: Pos2, color: Color32, cutout: Color32) {
     painter.circle_filled(c, 4.6, color);
     painter.circle_filled(c + Vec2::new(1.9, -1.5), 3.9, cutout);
 }
 
-/// 太阳/月亮双态主题滑块。返回用户点击的目标模式，未点击返回 `None`。
+/// 主题开关的视觉尺寸。
+const SWITCH_W: f32 = 60.0;
+const SWITCH_H: f32 = 30.0;
+/// 滑块与轨道内缘的留白。
+const SWITCH_INSET: f32 = 3.0;
+/// 滑块半径。60×30 的轨道行程因此是 60 - 2×3 - 2×12 = 30px。
+const SWITCH_R: f32 = (SWITCH_H - SWITCH_INSET * 2.0) / 2.0;
+
+/// 滑块圆心 x。`t = 0` 贴左（浅色），`t = 1` 贴右（深色）。
+fn thumb_x(rect: Rect, t: f32) -> f32 {
+    let x0 = rect.left() + SWITCH_INSET + SWITCH_R;
+    let x1 = rect.right() - SWITCH_INSET - SWITCH_R;
+    x0 + (x1 - x0) * t.clamp(0.0, 1.0)
+}
+
+/// 太阳/月亮双态主题开关。返回用户点击的目标模式，未点击返回 `None`。
 ///
-/// 左右各是一个独立命中区，所以能分侧 hover 和 tooltip。滑块位置跟
-/// `effective_is_dark`（当前实际生效的主题）走；`mode` 为 `System` 时滑块
-/// 画成空心的，用形状本身告诉用户"颜色是跟着系统走的"。
+/// 整条是一个命中区（再外扩 4px），点哪里都翻到另一侧——只有两个状态，
+/// 分左右两个半区反而会出现"点已选中的那侧没反应"。滑块位置跟
+/// `effective_is_dark`（当前实际生效的主题）走，200ms 缓动滑过去，动画途中
+/// 再点一下会平滑折返。`mode` 为 `System` 时滑块画成空心的，用形状本身
+/// 告诉用户"颜色是跟着系统走的"。
 pub fn theme_switch(
     ui: &mut Ui,
     p: &Palette,
     mode: ThemeMode,
     effective_is_dark: bool,
 ) -> Option<ThemeMode> {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 28.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(SWITCH_W, SWITCH_H), Sense::hover());
 
-    let half = rect.width() / 2.0;
-    let left_rect = Rect::from_min_size(rect.min, Vec2::new(half, rect.height()));
-    let right_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + half, rect.top()),
-        Vec2::new(half, rect.height()),
+    // 视觉尺寸不变，命中区向外扩 4px。动画进行中 egui 会自己 request_repaint。
+    let hit = ui
+        .interact(
+            rect.expand(4.0),
+            ui.id().with("theme_switch"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if effective_is_dark {
+            "切换到浅色"
+        } else {
+            "切换到深色"
+        });
+    let t = ui.ctx().animate_bool_with_time_and_easing(
+        ui.id().with("theme_slide"),
+        effective_is_dark,
+        0.20,
+        egui::emath::easing::cubic_out,
     );
-    let left = ui
-        .interact(left_rect, ui.id().with("theme_light"), Sense::click())
-        .on_hover_text("浅色");
-    let right = ui
-        .interact(right_rect, ui.id().with("theme_dark"), Sense::click())
-        .on_hover_text("深色");
 
     let painter = ui.painter();
     let cy = rect.center().y;
+    let radius = CornerRadius::same(15);
+    let thumb_c = Pos2::new(thumb_x(rect, t), cy);
+    // 跟随系统时滑块是空心的，它脚下的底色就是轨道色
+    let thumb_bg = if mode == ThemeMode::System {
+        p.track
+    } else {
+        p.knob
+    };
 
-    // 轨道
-    painter.rect_filled(rect, CornerRadius::same(14), p.track);
+    // 1. 轨道
+    painter.rect_filled(rect, radius, p.track);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(14),
-        Stroke::new(1.0_f32, p.border),
+        radius,
+        Stroke::new(
+            1.0_f32,
+            if hit.hovered() {
+                p.text_tertiary.gamma_multiply(0.8)
+            } else {
+                p.border
+            },
+        ),
         StrokeKind::Inside,
     );
 
-    // 滑块：跟随系统时空心，显式选择时实心
-    let thumb_r = rect.height() / 2.0 - 3.0;
-    let thumb_x = if effective_is_dark {
-        rect.right() - 3.0 - thumb_r
-    } else {
-        rect.left() + 3.0 + thumb_r
-    };
-    let thumb_c = Pos2::new(thumb_x, cy);
-    painter.circle_filled(thumb_c, thumb_r, p.card);
-    let thumb_stroke = if mode == ThemeMode::System {
-        Stroke::new(1.0_f32, p.text_tertiary.gamma_multiply(0.55))
-    } else {
-        Stroke::new(1.0_f32, p.border)
-    };
-    painter.circle_stroke(thumb_c, thumb_r, thumb_stroke);
+    // 2. 两端图标常驻弱色，提示"这个开关有两档"。它们在滑块下面一层，
+    //    被盖住就看不见了，所以这里不必判断"图标底下压着什么颜色"。
+    let sun_c = Pos2::new(rect.left() + SWITCH_INSET + SWITCH_R, cy);
+    let moon_c = Pos2::new(rect.right() - SWITCH_INSET - SWITCH_R, cy);
+    let dim = p.text_tertiary;
+    draw_sun(painter, sun_c, dim);
+    draw_moon(painter, moon_c, dim, p.track);
 
-    // 图标。未选中侧在 hover 时提亮一档，给出可点的暗示。
-    let sun_c = Pos2::new(rect.left() + 14.0, cy);
-    let moon_c = Pos2::new(rect.right() - 14.0, cy);
-    // 选中侧与悬停侧用主文字色，另一侧退一档——否则未选中图标在轨道上几乎看不见
-    let sun_color = if !effective_is_dark || left.hovered() {
-        p.text_primary
+    // 3. 滑块：显式选择时实心，跟随系统时空心。必须画在图标之上——不透明
+    //    且最后落笔，滑过哪端就盖住哪端（旧实现靠"猜脚下底色"来挖月牙，
+    //    滑块一动就会在途中闪出一个错色的圈）。
+    if mode != ThemeMode::System {
+        painter.circle_filled(thumb_c, SWITCH_R, p.knob);
+    }
+    painter.circle_stroke(
+        thumb_c,
+        SWITCH_R,
+        Stroke::new(
+            1.0_f32,
+            if mode == ThemeMode::System || hit.hovered() {
+                p.text_tertiary.gamma_multiply(0.7)
+            } else {
+                p.border
+            },
+        ),
+    );
+
+    // 4. 滑块上的主动图标，跟着滑块一起滑
+    if effective_is_dark {
+        draw_moon(painter, thumb_c, p.text_primary, thumb_bg);
     } else {
-        p.text_secondary
-    };
-    let moon_color = if effective_is_dark || right.hovered() {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
+        draw_sun(painter, thumb_c, p.text_primary);
+    }
 
-    // 挖洞色必须取图标正下方的底色：月亮被滑块盖住时是滑块色，落在轨道上
-    // 则是轨道色。取错会在月牙内侧露出一个错色的小圈。
-    let moon_bg = if effective_is_dark { p.card } else { p.track };
-
-    draw_sun(painter, sun_c, sun_color);
-    draw_moon(painter, moon_c, moon_color, moon_bg);
-
-    if left.clicked() {
-        Some(ThemeMode::Light)
-    } else if right.clicked() {
-        Some(ThemeMode::Dark)
+    if hit.clicked() {
+        Some(if effective_is_dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        })
     } else {
         None
     }
@@ -527,14 +568,22 @@ mod tests {
             assert!(c.jit_bar.width() >= 64.0, "row_w={row_w} 条被压得太窄");
             // 两根条等宽，视觉节奏一致
             assert!((c.avg_bar.width() - c.jit_bar.width()).abs() < 0.01);
+            // 「平均延迟 (ms)」右对齐到 avg_right，左缘不能压进「收包」表头
+            assert!(
+                c.avg_right - AVG_HEADER_W >= c.recv_right + 8.0,
+                "row_w={row_w} 平均延迟表头与收包只隔 {}px",
+                c.avg_right - AVG_HEADER_W - c.recv_right
+            );
         }
     }
 
     #[test]
     fn columns_headers_do_not_overlap_bars() {
         let c = cols(572.0);
-        // 「平均延迟」12px 约 48px 宽，右对齐到 avg_right 后不能压到条
-        assert!(c.avg_right - 48.0 > c.avg_bar.left() - 56.0 - 6.0);
+        // 表头右对齐在 avg_right，不可能伸到条上（条起点本来就在 avg_right + BAR_GAP）
+        assert!(c.avg_right + BAR_GAP <= c.avg_bar.left() + 0.01);
+        // 表头左缘落在「收包」右缘之外
+        assert!(c.avg_right - AVG_HEADER_W >= c.recv_right);
         // 「收包」24px 右对齐到 recv_right，不能碰地址列
         assert!(c.recv_right - 24.0 > c.ip_x + IP_W);
     }
@@ -547,5 +596,34 @@ mod tests {
         assert_eq!(jitter_color(&p, 13.4), p.accent);
         assert_eq!(jitter_color(&p, 33.3), p.warn);
         assert_eq!(jitter_color(&p, 100.6), p.bad);
+    }
+
+    #[test]
+    fn rtt_color_thresholds() {
+        let p = crate::theme::LIGHT;
+        assert_eq!(rtt_color(&p, 9.9), p.ok);
+        assert_eq!(rtt_color(&p, 10.0), p.accent);
+        assert_eq!(rtt_color(&p, 49.9), p.accent);
+        assert_eq!(rtt_color(&p, 50.0), p.warn);
+        assert_eq!(rtt_color(&p, 149.9), p.warn);
+        assert_eq!(rtt_color(&p, 150.0), p.bad);
+    }
+
+    /// 滑块必须始终整个落在轨道内，且两端各留 `SWITCH_INSET`。
+    #[test]
+    fn thumb_travels_inside_track() {
+        let rect = Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(SWITCH_W, SWITCH_H));
+        let left = thumb_x(rect, 0.0);
+        let right = thumb_x(rect, 1.0);
+        assert!((left - (rect.left() + SWITCH_INSET + SWITCH_R)).abs() < 0.01);
+        assert!((right - (rect.right() - SWITCH_INSET - SWITCH_R)).abs() < 0.01);
+        // 行程 30px，滑块两端都不越界
+        assert!((right - left - 30.0).abs() < 0.01, "行程 {}", right - left);
+        assert!(left - SWITCH_R > rect.left());
+        assert!(right + SWITCH_R < rect.right());
+        // 单调，且越界输入被夹住
+        assert!(thumb_x(rect, 0.5) > left && thumb_x(rect, 0.5) < right);
+        assert!((thumb_x(rect, -1.0) - left).abs() < 0.01);
+        assert!((thumb_x(rect, 2.0) - right).abs() < 0.01);
     }
 }

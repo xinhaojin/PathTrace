@@ -21,6 +21,8 @@ pub struct Palette {
     pub divider: Color32,
     /// 条形底轨、开关轨道。比 border 略深，否则在白卡片上几乎看不见。
     pub track: Color32,
+    /// 开关滑块。深色主题下不能复用 `card`——那比轨道还暗，滑块会读成一个洞。
+    pub knob: Color32,
     /// 滚动条滑块。
     pub scroll: Color32,
     pub text_primary: Color32,
@@ -49,6 +51,7 @@ pub const LIGHT: Palette = Palette {
     border: Color32::from_rgb(0xE7, 0xEA, 0xEF),
     divider: Color32::from_rgb(0xF1, 0xF3, 0xF6),
     track: Color32::from_rgb(0xE3, 0xE7, 0xED),
+    knob: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     scroll: Color32::from_rgb(0xC3, 0xCB, 0xD7),
     text_primary: Color32::from_rgb(0x1D, 0x29, 0x39),
     text_secondary: Color32::from_rgb(0x47, 0x54, 0x67),
@@ -71,6 +74,7 @@ pub const DARK: Palette = Palette {
     border: Color32::from_rgb(0x24, 0x2B, 0x36),
     divider: Color32::from_rgb(0x1F, 0x24, 0x2E),
     track: Color32::from_rgb(0x2C, 0x34, 0x40),
+    knob: Color32::from_rgb(0x3C, 0x47, 0x58),
     scroll: Color32::from_rgb(0x44, 0x4F, 0x5F),
     text_primary: Color32::from_rgb(0xF0, 0xF4, 0xFA),
     text_secondary: Color32::from_rgb(0xC2, 0xCB, 0xDA),

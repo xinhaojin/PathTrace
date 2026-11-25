@@ -60,6 +60,8 @@ pub struct App {
     copied_at: Option<Instant>,
     /// 当前主题选择（自动 / 浅色 / 深色）。
     theme_mode: ThemeMode,
+    /// 已经同步给窗口装饰的主题。只用来避免每帧重复发 viewport 命令。
+    applied_theme: Option<ThemeMode>,
     /// 延迟条比例尺上限（毫秒）。一次追踪内单调递增，避免条形来回缩水。
     scale_max: f32,
     /// 抖动条比例尺上限（百分比）。同样是单调递增。
@@ -99,6 +101,7 @@ impl App {
             is_admin: util::is_elevated(),
             copied_at: None,
             theme_mode,
+            applied_theme: None,
             scale_max: 20.0,
             jitter_max: 20.0,
             #[cfg(debug_assertions)]
@@ -408,6 +411,24 @@ impl App {
         let cfg = self.last_cfg.as_ref()?;
         let summary = self.summary.as_ref()?;
         Some(render_report(cfg, summary, self.port_result.as_ref()))
+    }
+
+    /// 把主题同步给窗口装饰（Windows 标题栏的明暗）。
+    ///
+    /// `ctx.set_theme` 只改 egui 内部状态；原生标题栏是 DWM 画的，不跟它走。
+    /// 系统深色 + 应用浅色时，标题栏会一直黑着。这里发 viewport 命令，
+    /// egui-winit 会转成 `window.set_theme(..)`，winit 再调 DWM 重画标题栏。
+    fn sync_native_theme(&mut self, ctx: &egui::Context) {
+        if self.applied_theme == Some(self.theme_mode) {
+            return;
+        }
+        self.applied_theme = Some(self.theme_mode);
+        let native = match self.theme_mode {
+            ThemeMode::System => egui::SystemTheme::SystemDefault,
+            ThemeMode::Light => egui::SystemTheme::Light,
+            ThemeMode::Dark => egui::SystemTheme::Dark,
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(native));
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -722,6 +743,7 @@ impl eframe::App for App {
         self.maybe_auto_run();
 
         self.poll(ctx);
+        self.sync_native_theme(ctx);
         self.toolbar(ctx);
         self.status_bar(ctx);
         self.table(ctx);
