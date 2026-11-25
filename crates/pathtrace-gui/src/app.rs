@@ -175,7 +175,9 @@ impl App {
         self.host = "34.0.224.125".to_string();
         self.proto = Protocol::Tcp;
         self.port = "443".to_string();
-        self.hops = vec![
+        // 演示数据也当作已提权，免得文档截图里多出一条 debug 构建才有的权限提示
+        self.is_admin = true;
+        let mut hops = vec![
             make(1, Some("192.168.100.254"), [Some(1.8), Some(2.1), Some(2.0)]),
             make(2, Some("10.10.0.1"), [Some(4.9), Some(5.2), Some(5.3)]),
             make(3, Some("172.16.4.9"), [Some(11.2), Some(13.6), Some(12.6)]),
@@ -183,15 +185,46 @@ impl App {
             make(5, None, [None, None, None]),
             make(6, None, [None, None, None]),
         ];
-        self.scale_max = scale::nice_ceiling(31.2);
+        // 默认 14 跳正好铺满窗口（无滚动条，适合截图）；调大才会触发滚动，
+        // 例如 PATHTRACE_DEMO_HOPS=26 用来验证表头对齐与自动贴底。
+        let total: u8 = std::env::var("PATHTRACE_DEMO_HOPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(14)
+            .clamp(1, 30);
+        let answered = total.min(14);
+        // 14 跳之后开始无应答：验证中断行高亮与虚线占位
+        for h in 7..=total {
+            let ip = format!("203.0.{}.{}", h, 10 + h);
+            let base = 34.0 + f32::from(h) * 5.5;
+            hops.push(if h <= answered {
+                make(
+                    h,
+                    Some(&ip),
+                    [Some(base), Some(base * 1.35), Some(base * 0.9)],
+                )
+            } else {
+                make(h, None, [None, None, None])
+            });
+        }
+        self.hops = hops;
+        let peak = self.hops.iter().filter_map(|h| h.avg_ms).fold(0.0, f32::max) * 1.35;
+        self.scale_max = scale::nice_ceiling(peak);
         let target: Ipv4Addr = "34.0.224.125".parse().unwrap();
         self.last_cfg = Some(TraceConfig::new("34.0.224.125", target, Protocol::Tcp));
+        let last_responder = self
+            .hops
+            .iter()
+            .rev()
+            .find(|h| h.addr.is_some())
+            .map(|h| (h.hop, h.addr.unwrap()));
+        let responsive_hops = self.hops.iter().filter(|h| h.addr.is_some()).count();
         self.summary = Some(TraceSummary {
             hops: self.hops.clone(),
             target_reached: false,
-            last_responder: Some((4, target)),
+            last_responder,
             cancelled: false,
-            responsive_hops: 4,
+            responsive_hops,
         });
         self.port_result = Some(PortTestResult {
             verdict: PortVerdict::Timeout,
@@ -470,7 +503,7 @@ impl App {
                                 copy = true;
                             }
                             if copied {
-                                ui.label(RichText::new("已复制").color(p.ok_text).size(13.0));
+                                ui.label(RichText::new("已复制").color(p.ok_text).size(12.0));
                             }
                         },
                     );
@@ -510,6 +543,7 @@ impl App {
         let is_admin = self.is_admin;
         let proto = self.proto;
         let tone = self.tone();
+        let max_hops = self.last_cfg.as_ref().map(|c| c.max_hops).unwrap_or(30);
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
             left: 16,
@@ -539,7 +573,7 @@ impl App {
 
                 ui.horizontal(|ui| {
                     widgets::status_dot(ui, color);
-                    ui.label(RichText::new(text).color(color).size(16.0));
+                    ui.label(RichText::new(text).color(color).size(15.0));
 
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -547,12 +581,13 @@ impl App {
                             if error.is_none() && conclusion.is_some() {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} · {} 跳",
+                                        "{} · {}/{} 跳",
                                         proto.as_str(),
-                                        hops
+                                        hops,
+                                        max_hops
                                     ))
                                     .color(p.text_tertiary)
-                                    .size(13.0),
+                                    .size(12.0),
                                 );
                             }
                         },
@@ -564,7 +599,7 @@ impl App {
                     ui.label(
                         RichText::new("非管理员运行：TCP/UDP 需要管理员权限")
                             .color(p.warn_text)
-                            .size(13.0),
+                            .size(12.0),
                     );
                 }
             });
@@ -593,23 +628,37 @@ impl App {
         });
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            // 卡片贴合内容高度：跳数少时不留一大片空洞，跳数多时由 ScrollArea 封顶
-            let rows_budget =
-                (ui.available_height() - widgets::HEADER_H - 24.0).max(widgets::ROW_H * 3.0);
+            // 卡片贴合内容高度：跳数少时不留一大片空洞，跳数多时由 ScrollArea 封顶。
+            // 预算里扣掉卡片上下留白（4 + 6）和描边，否则最后一行的下边框会被裁掉。
+            let viewport_h =
+                (ui.available_height() - widgets::HEADER_H - 12.0).max(widgets::ROW_H * 2.0);
+            let content_h = hops.len() as f32 * widgets::ROW_H;
+            // 滚动条出现时内容区会变窄，表头必须用同一宽度，否则列会错开。
+            // 这里自己判断是否需要滚动，不依赖 ScrollArea 滞后一帧的内部状态。
+            let bar_w = if content_h > viewport_h {
+                ui.spacing().scroll.allocated_width()
+            } else {
+                0.0
+            };
+            let row_w = (ui.available_width() - bar_w).max(240.0);
+
             widgets::card_frame(&p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.add_space(4.0);
-                widgets::table_header(ui, &p, scale_max);
+                widgets::table_header(ui, &p, scale_max, row_w);
                 egui::ScrollArea::vertical()
-                    .max_height(rows_budget)
+                    .max_height(viewport_h)
                     .auto_shrink([false, true])
+                    // 新的一跳到达时自动贴底；用户往回滚时 egui 会把
+                    // scroll_stuck_to_end 置 false 自动脱离，滚回底部又重新吸附。
+                    .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        // 行自带分隔线，不要再叠 item_spacing，否则行距虚高一截
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         if hops.is_empty() {
                             ui.add_space(20.0);
                             ui.label(
-                                RichText::new("暂无数据")
-                                    .color(p.text_tertiary)
-                                    .size(15.0),
+                                RichText::new("暂无数据").color(p.text_tertiary).size(14.0),
                             );
                         }
                         for hop in hops {
@@ -621,6 +670,7 @@ impl App {
                                 last_responder,
                                 finished,
                                 reached,
+                                row_w,
                             );
                         }
                     });

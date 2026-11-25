@@ -51,9 +51,17 @@ pub fn conclusion(cfg: &TraceConfig, summary: &TraceSummary, port: Option<&PortT
         return "已手动停止，结果不完整".to_string();
     }
 
-    let break_at = summary
-        .last_responder
-        .map(|(hop, _)| format!("第 {hop} 跳后中断"));
+    // 探满 max_hops 仍未到达：这不是「断在第 N 跳」，而是跳数预算用完了
+    let hit_cap = !summary.cancelled
+        && !summary.target_reached
+        && summary.hops.len() >= cfg.max_hops as usize;
+    let break_at = if hit_cap {
+        Some(format!("已探满 {} 跳", cfg.max_hops))
+    } else {
+        summary
+            .last_responder
+            .map(|(hop, _)| format!("第 {hop} 跳后中断"))
+    };
 
     let Some(p) = port else {
         return if summary.target_reached {
@@ -114,6 +122,41 @@ mod tests {
             elapsed: std::time::Duration::ZERO,
             detail: String::new(),
         }
+    }
+
+    /// 只有一个应答的最小 HopResult，用于凑跳数。
+    fn hop(hop: u8, addr: &str) -> crate::model::HopResult {
+        crate::model::HopResult {
+            hop,
+            addr: Some(addr.parse().unwrap()),
+            rtts: vec![Some(std::time::Duration::from_millis(10))],
+            statuses: vec![crate::model::ProbeStatus::TimeExceeded],
+            sent: 1,
+            recv: 1,
+            avg_ms: Some(10.0),
+            reached_target: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// 探满 max_hops 仍未到达：不能说「断在第 30 跳」，那是跳数预算用完了。
+    #[test]
+    fn full_hop_budget_is_not_a_break() {
+        let mut c = cfg(Protocol::Icmp, 0);
+        c.max_hops = 2;
+        let mut s = summary(Some((2, "10.0.0.2")), false, false);
+        s.hops = vec![hop(1, "10.0.0.1"), hop(2, "10.0.0.2")];
+        assert_eq!(conclusion(&c, &s, None), "已探满 2 跳");
+    }
+
+    /// 提前静默终止（未用满跳数）仍按「断在第 N 跳」表述。
+    #[test]
+    fn early_silence_is_a_break() {
+        let mut c = cfg(Protocol::Icmp, 0);
+        c.max_hops = 30;
+        let mut s = summary(Some((2, "10.0.0.2")), false, false);
+        s.hops = vec![hop(1, "10.0.0.1"), hop(2, "10.0.0.2")];
+        assert_eq!(conclusion(&c, &s, None), "第 2 跳后中断");
     }
 
     /// 用户实际遇到的场景：端口无应答，路径断在第 5 跳。

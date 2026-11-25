@@ -12,13 +12,13 @@ use pathtrace_core::model::HopResult;
 use crate::scale;
 use crate::theme::Palette;
 
-/// 行高（16px 正文 + 上下留白）。
-pub const ROW_H: f32 = 40.0;
+/// 行高（15px 正文 + 上下留白）。
+pub const ROW_H: f32 = 36.0;
 /// 表头高度。
-pub const HEADER_H: f32 = 34.0;
+pub const HEADER_H: f32 = 32.0;
 
 const PAD: f32 = 20.0;
-const BAR_H: f32 = 8.0;
+const BAR_H: f32 = 7.0;
 
 /// 行内各列的 x 坐标。表头与数据行共用，保证严格对齐。
 pub struct Columns {
@@ -110,8 +110,9 @@ fn rtt_color(p: &Palette, avg_ms: f32) -> Color32 {
     }
 }
 
-pub fn table_header(ui: &mut Ui, p: &Palette, scale_max: f32) {
-    let width = ui.available_width();
+/// 表头。`width` 由调用方给定，必须与数据行宽度一致——右侧滚动条出现时
+/// 内容区会变窄，若这里用 `available_width()` 就会和数据行错开。
+pub fn table_header(ui: &mut Ui, p: &Palette, scale_max: f32, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_H), Sense::hover());
     let c = columns(rect);
     let y = rect.center().y;
@@ -143,7 +144,7 @@ pub fn table_header(ui: &mut Ui, p: &Palette, scale_max: f32) {
     );
 }
 
-/// 画一行跳数，返回该行的交互响应。
+/// 画一行跳数，返回该行的交互响应。`width` 与表头保持一致。
 pub fn hop_row(
     ui: &mut Ui,
     p: &Palette,
@@ -152,8 +153,8 @@ pub fn hop_row(
     last_responder: Option<u8>,
     finished: bool,
     reached: bool,
+    width: f32,
 ) -> Response {
-    let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
     let c = columns(rect);
     let state = row_state(hop, last_responder, finished, reached);
@@ -184,9 +185,9 @@ pub fn hop_row(
         );
     }
 
-    let f_num = FontId::monospace(16.0);
-    let f_txt = FontId::proportional(16.0);
-    let f_small = FontId::monospace(14.0);
+    let f_num = FontId::monospace(15.0);
+    let f_txt = FontId::proportional(15.0);
+    let f_small = FontId::monospace(13.0);
 
     // Hop 序号
     painter.text(

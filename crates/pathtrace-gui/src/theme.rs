@@ -194,18 +194,20 @@ pub fn apply_palette(style: &mut egui::Style, p: &Palette) {
     style.spacing.interact_size.y = 34.0;
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = false;
+    // 让滚动条从卡片内边缘缩进一点，否则它正好压在卡片右边框上，把描边截断
+    style.spacing.scroll.bar_outer_margin = 4.0;
 
     apply_typography(style);
 }
 
-/// 字号基准 16px：比原来 13px 大两号，一屏仍能放下 10 跳以上。
+/// 字号基准 15px：比 16px 收一档，表格一屏能多放两跳。
 pub fn apply_typography(style: &mut egui::Style) {
     style.text_styles = [
-        (TextStyle::Body, FontId::proportional(16.0)),
-        (TextStyle::Button, FontId::proportional(16.0)),
-        (TextStyle::Small, FontId::proportional(13.0)),
-        (TextStyle::Heading, FontId::proportional(20.0)),
-        (TextStyle::Monospace, FontId::monospace(16.0)),
+        (TextStyle::Body, FontId::proportional(15.0)),
+        (TextStyle::Button, FontId::proportional(15.0)),
+        (TextStyle::Small, FontId::proportional(12.0)),
+        (TextStyle::Heading, FontId::proportional(19.0)),
+        (TextStyle::Monospace, FontId::monospace(15.0)),
     ]
     .into();
 }
