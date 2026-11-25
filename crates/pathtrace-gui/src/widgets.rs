@@ -11,7 +11,7 @@ use eframe::egui::{
 use pathtrace_core::model::HopResult;
 
 use crate::scale;
-use crate::theme::{Palette, ThemeMode};
+use crate::theme::Palette;
 
 /// 行高（15px 正文 + 上下留白）。
 pub const ROW_H: f32 = 36.0;
@@ -408,7 +408,7 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
 }
 
 /// 太阳图标：实心圆心 + 8 根射线。
-fn draw_sun(painter: &egui::Painter, c: Pos2, color: Color32) {
+pub(crate) fn draw_sun(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.circle_filled(c, 2.4, color);
     for i in 0..8 {
         let a = std::f32::consts::TAU * i as f32 / 8.0;
@@ -424,134 +424,183 @@ fn draw_sun(painter: &egui::Painter, c: Pos2, color: Color32) {
 ///
 /// 不能用多边形填充来近似月牙——epaint 的 `PathShape` 只对凸多边形做扇形
 /// 三角化，凹的月牙会被填成实心圆。挖洞法的代价是挖洞色必须精确等于该
-/// 图标正下方的底色：画在轨道上传 `p.track`，画在滑块上传滑块填充色。
-fn draw_moon(painter: &egui::Painter, c: Pos2, color: Color32, cutout: Color32) {
+/// 图标正下方的底色：分段控件里就是 `seg_bg()` 返回的那个值。
+pub(crate) fn draw_moon(painter: &egui::Painter, c: Pos2, color: Color32, cutout: Color32) {
     painter.circle_filled(c, 4.6, color);
     painter.circle_filled(c + Vec2::new(1.9, -1.5), 3.9, cutout);
 }
 
-/// 主题开关的视觉尺寸。
+/// 齿轮轮廓的顶点。8 齿，齿根 / 齿顶两档半径交替。
 ///
-/// 宽度对外可见：工具栏要在折行前判断「参数组 + 开关」是否放得下。
-pub(crate) const SWITCH_W: f32 = 60.0;
-const SWITCH_H: f32 = 30.0;
-/// 滑块与轨道内缘的留白。
-const SWITCH_INSET: f32 = 3.0;
-/// 滑块半径。60×30 的轨道行程因此是 60 - 2×3 - 2×12 = 30px。
-const SWITCH_R: f32 = (SWITCH_H - SWITCH_INSET * 2.0) / 2.0;
-
-/// 滑块圆心 x。`t = 0` 贴左（浅色），`t = 1` 贴右（深色）。
-fn thumb_x(rect: Rect, t: f32) -> f32 {
-    let x0 = rect.left() + SWITCH_INSET + SWITCH_R;
-    let x1 = rect.right() - SWITCH_INSET - SWITCH_R;
-    x0 + (x1 - x0) * t.clamp(0.0, 1.0)
+/// 抽成纯函数是为了能单测：几何一改（齿数、半径）测试就跟着发现。
+fn gear_points(c: Pos2) -> Vec<Pos2> {
+    const TEETH: usize = 8;
+    // 齿根 6.2 / 齿顶 8.6：外接半径 8.6，在 20px 的图标盒里留 1.4px 余量
+    const R_ROOT: f32 = 6.2;
+    const R_TIP: f32 = 8.6;
+    let mut pts = Vec::with_capacity(TEETH * 4);
+    for i in 0..TEETH {
+        let a = std::f32::consts::TAU * i as f32 / TEETH as f32;
+        for (r, da) in [
+            (R_ROOT, -0.28),
+            (R_TIP, -0.14),
+            (R_TIP, 0.14),
+            (R_ROOT, 0.28),
+        ] {
+            pts.push(c + Vec2::angled(a + da) * r);
+        }
+    }
+    pts
 }
 
-/// 太阳/月亮双态主题开关。返回用户点击的目标模式，未点击返回 `None`。
+/// 齿轮图标：外轮廓描边 + 内孔描边。
 ///
-/// 整条是一个命中区（再外扩 4px），点哪里都翻到另一侧——只有两个状态，
-/// 分左右两个半区反而会出现"点已选中的那侧没反应"。滑块位置跟
-/// `effective_is_dark`（当前实际生效的主题）走，200ms 缓动滑过去，动画途中
-/// 再点一下会平滑折返。`mode` 为 `System` 时滑块画成空心的，用形状本身
-/// 告诉用户"颜色是跟着系统走的"。
-pub fn theme_switch(
+/// 齿轮是凹多边形，`Shape::convex_polygon` 只对凸多边形做扇形三角化，凹处会被
+/// 填平，所以走 `closed_line`。内孔也用描边而不是挖洞——按钮 hover 时底色会变，
+/// 挖洞色就得跟着变，多一个容易画错的隐式依赖。
+pub(crate) fn draw_gear(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    painter.add(egui::Shape::closed_line(gear_points(c), stroke));
+    painter.circle_stroke(c, 2.7, stroke);
+}
+
+/// 工具栏右端的齿轮按钮（打开设置）。返回是否被点击。
+pub(crate) fn settings_button(ui: &mut Ui, p: &Palette) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+    let resp = ui
+        .interact(rect, ui.id().with("settings_btn"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("设置");
+    let color = if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), p.track);
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    draw_gear(ui.painter(), rect.center(), color);
+    resp.clicked()
+}
+
+/// 分段控件的高度。
+pub(crate) const SEG_H: f32 = 30.0;
+
+/// 分段内可选的图标。主题那两个选项借用太阳/月亮，和原来的开关图标保持同一套。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegIcon {
+    Sun,
+    Moon,
+}
+
+/// 分段控件的一段。
+pub(crate) struct Seg<'a> {
+    pub label: &'a str,
+    pub icon: Option<SegIcon>,
+}
+
+/// 段的底色。选中段是 `knob`（像被托起来的一枚胶囊），未选中是轨道色。
+///
+/// 单独抽出来是因为 `draw_moon` 的挖洞色必须**精确**等于它，否则月牙内侧会
+/// 露出一个错色的小圈。测试直接断言这两个值同源。
+fn seg_bg(p: &Palette, selected: bool) -> Color32 {
+    if selected {
+        p.knob
+    } else {
+        p.track
+    }
+}
+
+/// 把整条矩形均分成 `n` 段。首尾相接、互不重叠。
+fn seg_rects(rect: Rect, n: usize) -> Vec<Rect> {
+    let w = rect.width() / n.max(1) as f32;
+    (0..n)
+        .map(|i| {
+            Rect::from_min_size(
+                Pos2::new(rect.left() + w * i as f32, rect.top()),
+                Vec2::new(w, rect.height()),
+            )
+        })
+        .collect()
+}
+
+/// 横向分段选择器（主题、默认协议共用）。返回新选中的下标，未点击返回 `None`。
+///
+/// 相比两态开关的好处是能容纳第三个状态：主题的「跟随系统」以前只能在启动时
+/// 生效，选了显式主题就再也回不去，除非重启。
+pub(crate) fn segmented(
     ui: &mut Ui,
     p: &Palette,
-    mode: ThemeMode,
-    effective_is_dark: bool,
-) -> Option<ThemeMode> {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(SWITCH_W, SWITCH_H), Sense::hover());
+    salt: &str,
+    items: &[Seg<'_>],
+    selected: usize,
+    width: f32,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SEG_H), Sense::hover());
 
-    // 视觉尺寸不变，命中区向外扩 4px。动画进行中 egui 会自己 request_repaint。
-    let hit = ui
-        .interact(
-            rect.expand(4.0),
-            ui.id().with("theme_switch"),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if effective_is_dark {
-            "切换到浅色"
-        } else {
-            "切换到深色"
-        });
-    let t = ui.ctx().animate_bool_with_time_and_easing(
-        ui.id().with("theme_slide"),
-        effective_is_dark,
-        0.20,
-        egui::emath::easing::cubic_out,
-    );
+    // 交互必须先全部注册完，之后才能拿 `&Painter`——`ui.painter()` 借的是 ui，
+    // 中途再 `ui.interact` 会撞借用检查。
+    let hits: Vec<(Rect, Response)> = seg_rects(rect, items.len())
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let resp = ui
+                .interact(r, ui.id().with((salt, i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            (r, resp)
+        })
+        .collect();
 
     let painter = ui.painter();
-    let cy = rect.center().y;
-    let radius = CornerRadius::same(15);
-    let thumb_c = Pos2::new(thumb_x(rect, t), cy);
-    // 跟随系统时滑块是空心的，它脚下的底色就是轨道色
-    let thumb_bg = if mode == ThemeMode::System {
-        p.track
-    } else {
-        p.knob
-    };
-
-    // 1. 轨道
+    let radius = CornerRadius::same(8);
     painter.rect_filled(rect, radius, p.track);
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(
-            1.0_f32,
-            if hit.hovered() {
-                p.text_tertiary.gamma_multiply(0.8)
-            } else {
-                p.border
-            },
-        ),
+        Stroke::new(1.0_f32, p.border),
         StrokeKind::Inside,
     );
 
-    // 2. 两端图标常驻弱色，提示"这个开关有两档"。它们在滑块下面一层，
-    //    被盖住就看不见了，所以这里不必判断"图标底下压着什么颜色"。
-    let sun_c = Pos2::new(rect.left() + SWITCH_INSET + SWITCH_R, cy);
-    let moon_c = Pos2::new(rect.right() - SWITCH_INSET - SWITCH_R, cy);
-    let dim = p.text_tertiary;
-    draw_sun(painter, sun_c, dim);
-    draw_moon(painter, moon_c, dim, p.track);
-
-    // 3. 滑块：显式选择时实心，跟随系统时空心。必须画在图标之上——不透明
-    //    且最后落笔，滑过哪端就盖住哪端（旧实现靠"猜脚下底色"来挖月牙，
-    //    滑块一动就会在途中闪出一个错色的圈）。
-    if mode != ThemeMode::System {
-        painter.circle_filled(thumb_c, SWITCH_R, p.knob);
-    }
-    painter.circle_stroke(
-        thumb_c,
-        SWITCH_R,
-        Stroke::new(
-            1.0_f32,
-            if mode == ThemeMode::System || hit.hovered() {
-                p.text_tertiary.gamma_multiply(0.7)
-            } else {
-                p.border
-            },
-        ),
-    );
-
-    // 4. 滑块上的主动图标，跟着滑块一起滑
-    if effective_is_dark {
-        draw_moon(painter, thumb_c, p.text_primary, thumb_bg);
-    } else {
-        draw_sun(painter, thumb_c, p.text_primary);
-    }
-
-    if hit.clicked() {
-        Some(if effective_is_dark {
-            ThemeMode::Light
+    let mut clicked = None;
+    for (i, (r, resp)) in hits.iter().enumerate() {
+        let sel = i == selected;
+        if sel {
+            let pill = r.shrink(2.5);
+            painter.rect_filled(pill, CornerRadius::same(6), p.knob);
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, p.border),
+                StrokeKind::Inside,
+            );
+        }
+        // 未选中段靠文字色表达可点：hover 时从次要色提到主色，不额外铺底色，
+        // 免得挖洞色又多一种情况
+        let fg = if sel || resp.hovered() {
+            p.text_primary
         } else {
-            ThemeMode::Dark
-        })
-    } else {
-        None
+            p.text_secondary
+        };
+
+        let galley = painter.layout_no_wrap(items[i].label.to_owned(), FontId::proportional(13.0), fg);
+        let icon_w = if items[i].icon.is_some() { 13.0 } else { 0.0 };
+        let x0 = r.center().x - (icon_w + galley.size().x) / 2.0;
+        if let Some(icon) = items[i].icon {
+            let ic = Pos2::new(x0 + 5.5, r.center().y);
+            match icon {
+                SegIcon::Sun => draw_sun(painter, ic, fg),
+                SegIcon::Moon => draw_moon(painter, ic, fg, seg_bg(p, sel)),
+            }
+        }
+        let text_pos = Pos2::new(x0 + icon_w, r.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, fg);
+
+        if resp.clicked() {
+            clicked = Some(i);
+        }
     }
+    clicked
 }
 
 #[cfg(test)]
@@ -630,21 +679,58 @@ mod tests {
         assert_eq!(rtt_color(&p, 150.0), p.bad);
     }
 
-    /// 滑块必须始终整个落在轨道内，且两端各留 `SWITCH_INSET`。
+    /// 齿轮必须整体落在 20px 的图标盒内：齿数 8、半径只有齿根/齿顶两档。
     #[test]
-    fn thumb_travels_inside_track() {
-        let rect = Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(SWITCH_W, SWITCH_H));
-        let left = thumb_x(rect, 0.0);
-        let right = thumb_x(rect, 1.0);
-        assert!((left - (rect.left() + SWITCH_INSET + SWITCH_R)).abs() < 0.01);
-        assert!((right - (rect.right() - SWITCH_INSET - SWITCH_R)).abs() < 0.01);
-        // 行程 30px，滑块两端都不越界
-        assert!((right - left - 30.0).abs() < 0.01, "行程 {}", right - left);
-        assert!(left - SWITCH_R > rect.left());
-        assert!(right + SWITCH_R < rect.right());
-        // 单调，且越界输入被夹住
-        assert!(thumb_x(rect, 0.5) > left && thumb_x(rect, 0.5) < right);
-        assert!((thumb_x(rect, -1.0) - left).abs() < 0.01);
-        assert!((thumb_x(rect, 2.0) - right).abs() < 0.01);
+    fn gear_fits_icon_box() {
+        let c = Pos2::new(50.0, 50.0);
+        let pts = gear_points(c);
+        assert_eq!(pts.len(), 32, "8 齿 × 每齿 4 点");
+        let mut radii: Vec<f32> = pts.iter().map(|p| (*p - c).length()).collect();
+        radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        radii.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        assert_eq!(radii.len(), 2, "半径应只有两档：{radii:?}");
+        assert!(radii[1] <= 9.0, "外接半径 {} 超出图标盒", radii[1]);
+    }
+
+    /// 三段必须首尾相接、等宽、不重叠，并且总宽正好等于控件宽。
+    #[test]
+    fn segmented_covers_width() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(210.0, SEG_H));
+        let segs = seg_rects(rect, 3);
+        assert_eq!(segs.len(), 3);
+        assert!((segs[0].left() - rect.left()).abs() < 0.01);
+        assert!((segs[2].right() - rect.right()).abs() < 0.01);
+        for w in segs.windows(2) {
+            assert!((w[0].right() - w[1].left()).abs() < 0.01, "段之间有缝或重叠");
+            assert!((w[0].width() - w[1].width()).abs() < 0.01);
+        }
+    }
+
+    /// 点击落在第几段：按 x 均分（210/3 = 每段 70px）。
+    #[test]
+    fn segmented_hit_maps_to_index() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(210.0, SEG_H));
+        let segs = seg_rects(rect, 3);
+        let idx = |x: f32| segs.iter().position(|r| r.contains(Pos2::new(x, 10.0)));
+        assert_eq!(idx(5.0), Some(0));
+        assert_eq!(idx(69.0), Some(0));
+        assert_eq!(idx(71.0), Some(1));
+        assert_eq!(idx(130.0), Some(1));
+        assert_eq!(idx(150.0), Some(2));
+        assert_eq!(idx(205.0), Some(2));
+    }
+
+    /// 月牙的挖洞色必须就是该段底色，否则内侧会冒出错色小圈。
+    #[test]
+    fn moon_cutout_matches_segment_bg() {
+        let light = crate::theme::LIGHT;
+        assert_eq!(seg_bg(&light, true), light.knob);
+        assert_eq!(seg_bg(&light, false), light.track);
+        let dark = crate::theme::DARK;
+        assert_eq!(seg_bg(&dark, true), dark.knob);
+        assert_eq!(seg_bg(&dark, false), dark.track);
+        // 选中段的胶囊色和轨道色必须真的不同，否则"选中"看不出来
+        assert_ne!(light.knob, light.track);
+        assert_ne!(dark.knob, dark.track);
     }
 }

@@ -9,8 +9,6 @@ use egui::{Color32, RichText};
 use pathtrace_core::engine::{run_trace, CancelToken};
 use pathtrace_core::model::{
     parse_max_hops, parse_max_silent, HopResult, Protocol, TraceConfig, TraceEvent, TraceSummary,
-    MAX_HOPS_DEFAULT, MAX_HOPS_MAX, MAX_HOPS_MIN, MAX_SILENT_DEFAULT, MAX_SILENT_MAX,
-    MAX_SILENT_MIN,
 };
 use pathtrace_core::portprobe::{test_port, PortTestResult, PortVerdict};
 use pathtrace_core::report::{conclusion, render_report};
@@ -18,6 +16,7 @@ use pathtrace_core::util;
 
 use crate::font;
 use crate::scale;
+use crate::settings::{self, Settings};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::widgets;
 
@@ -48,50 +47,6 @@ enum Msg {    Started(TraceConfig),
     Error(String),
 }
 
-/// 参数输入框的内容宽。`TextEdit::desired_width` 不含 margin，实际占位还要加
-/// 左右各 2px（见 `num_field`），所以外框是 30。
-const PARAM_FIELD_INNER_W: f32 = 26.0;
-
-/// 参数组总宽：两对「标签 24 + 间距 8 + 输入框 30」，再加组间间距 8。
-///
-/// 这个数字必须精确：760px 窗口首行扣掉表单与主题开关后只剩约 146px（TCP）/
-/// 140px（ICMP），组宽一旦超了就会掉行，切换协议时工具栏会上下跳。
-const PARAM_GROUP_W: f32 = (24.0 + 8.0 + 30.0) * 2.0 + 8.0;
-
-/// 窄参数输入框：两位数字够用，居中显示，高度与工具栏其它控件对齐。
-fn num_field<'a>(buf: &'a mut String, hint: &'static str) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(buf)
-        .hint_text(hint)
-        .desired_width(PARAM_FIELD_INNER_W)
-        .margin(egui::Margin::symmetric(2, 7))
-        .min_size(egui::Vec2::new(30.0, 34.0))
-        .horizontal_align(egui::Align::Center)
-}
-
-/// 失焦归一：能解析就夹紧写回，不能解析（空、字母、超长）保留旧值，
-/// 最后把缓冲重写成规范数字——输入框里永远只显示合法值。
-///
-/// 幂等，没有副作用，所以在禁用瞬间误触 `lost_focus` 也不会出问题。
-fn sync_num_field(buf: &mut String, value: &mut u8, parse: fn(&str) -> Option<u8>) {
-    if let Some(v) = parse(buf) {
-        *value = v;
-    }
-    *buf = value.to_string();
-}
-
-/// 校验两个参数框的文本。成功返回夹紧后的值，失败返回可直接进状态栏的提示。
-fn parse_params(hops: &str, silent: &str) -> Result<(u8, u8), String> {
-    match (parse_max_hops(hops), parse_max_silent(silent)) {
-        (Some(h), Some(s)) => Ok((h, s)),
-        (None, _) => Err(format!(
-            "最大跳数需为 {MAX_HOPS_MIN}–{MAX_HOPS_MAX} 之间的数字"
-        )),
-        (_, None) => Err(format!(
-            "静默跳数需为 {MAX_SILENT_MIN}–{MAX_SILENT_MAX} 之间的数字"
-        )),
-    }
-}
-
 pub struct App {
     host: String,
     port: String,
@@ -106,21 +61,23 @@ pub struct App {
     error: Option<String>,
     is_admin: bool,
     copied_at: Option<Instant>,
-    /// 当前主题选择（自动 / 浅色 / 深色）。
-    theme_mode: ThemeMode,
-    /// 已经同步给窗口装饰的主题。只用来避免每帧重复发 viewport 命令。
-    applied_theme: Option<ThemeMode>,
     /// 延迟条比例尺上限（毫秒）。一次追踪内单调递增，避免条形来回缩水。
     scale_max: f32,
     /// 抖动条比例尺上限（百分比）。同样是单调递增。
     jitter_max: f32,
-    /// 最大跳数：已提交的合法值。`start()`、状态栏兜底、非法输入回退都用它。
-    max_hops: u8,
-    /// 输入框缓冲，只在渲染与编辑时用。与 `max_hops` 在失焦和启动时同步。
-    max_hops_buf: String,
-    /// 连续无应答终止阈值，语义同上。
-    max_silent: u8,
-    max_silent_buf: String,
+    /// 用户偏好：跳数、静默阈值、默认协议、主题。持久化到 settings.ini。
+    ///
+    /// 以前这四项分散在工具栏上（主题是滑块、两个数字框内联），但「跳数」
+    /// 「静默」两个词对不熟悉 traceroute 的人不成立，统一收进设置面板后
+    /// 才有整行空间写解释。
+    settings: Settings,
+    /// 当前实际生效的主题。只用来避免每帧重复 set_theme + viewport 命令。
+    applied_theme: Option<ThemeMode>,
+    /// 设置面板是否展开。
+    settings_open: bool,
+    /// 两个数字框的输入缓冲。值在 `settings` 里，缓冲只负责显示与编辑中的文本。
+    hops_buf: String,
+    silent_buf: String,
     #[cfg(debug_assertions)]
     auto_done: bool,
 }
@@ -130,21 +87,29 @@ impl App {
         font::install(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
 
+        let settings = Settings::load();
         // 调试用：PATHTRACE_THEME=light|dark|system 强制主题，方便无头截图比对
         #[cfg(debug_assertions)]
-        let theme_mode = std::env::var("PATHTRACE_THEME")
-            .ok()
-            .and_then(|v| ThemeMode::parse(&v))
-            .unwrap_or(ThemeMode::System);
-        #[cfg(not(debug_assertions))]
-        let theme_mode = ThemeMode::System;
+        let settings = {
+            let mut s = settings;
+            if let Some(m) = std::env::var("PATHTRACE_THEME")
+                .ok()
+                .and_then(|v| ThemeMode::parse(&v))
+            {
+                s.theme = m;
+            }
+            s
+        };
 
-        cc.egui_ctx.set_theme(theme_mode.preference());
+        cc.egui_ctx.set_theme(settings.theme.preference());
 
         Self {
             host: String::new(),
-            port: "443".to_string(),
-            proto: Protocol::Tcp,
+            port: match settings.proto {
+                Protocol::Tcp => "443".to_string(),
+                Protocol::Udp | Protocol::Icmp => String::new(),
+            },
+            proto: settings.proto,
             running: false,
             cancel: None,
             rx: None,
@@ -155,14 +120,14 @@ impl App {
             error: None,
             is_admin: util::is_elevated(),
             copied_at: None,
-            theme_mode,
             applied_theme: None,
             scale_max: 20.0,
             jitter_max: 20.0,
-            max_hops: MAX_HOPS_DEFAULT,
-            max_hops_buf: MAX_HOPS_DEFAULT.to_string(),
-            max_silent: MAX_SILENT_DEFAULT,
-            max_silent_buf: MAX_SILENT_DEFAULT.to_string(),
+            settings_open: cfg!(debug_assertions)
+                && std::env::var_os("PATHTRACE_OPEN_SETTINGS").is_some(),
+            hops_buf: settings.max_hops.to_string(),
+            silent_buf: settings.max_silent.to_string(),
+            settings,
             #[cfg(debug_assertions)]
             auto_done: false,
         }
@@ -324,17 +289,14 @@ impl App {
         };
     }
 
-    /// 把两个参数框的文本提交为真值。成功时顺手把缓冲写成规范数字，
-    /// 失败时返回可直接放进状态栏的中文提示。
+    /// 设置面板改了「默认协议」时把当前选择也跟上。
     ///
-    /// 失焦时已经归一过一次，这里只是保底：用户可能在没失焦的情况下直接点「开始」。
-    fn commit_params(&mut self) -> Result<(), String> {
-        let (h, s) = parse_params(&self.max_hops_buf, &self.max_silent_buf)?;
-        self.max_hops = h;
-        self.max_silent = s;
-        self.max_hops_buf = h.to_string();
-        self.max_silent_buf = s.to_string();
-        Ok(())
+    /// 不同步的话面板显示 ICMP、工具栏仍是 TCP，用户会以为设置没生效。
+    /// 运行中不打断正在进行的追踪，保留到下次——面板里有一行提示说明这点。
+    fn apply_settings_proto(&mut self, p: Protocol) {
+        if !self.running {
+            self.set_proto(p);
+        }
     }
 
     fn start(&mut self) {
@@ -343,11 +305,8 @@ impl App {
             self.error = Some("请输入目标 IP 或域名".to_string());
             return;
         }
-        if let Err(msg) = self.commit_params() {
-            self.error = Some(msg);
-            return;
-        }
-        let (max_hops, max_silent) = (self.max_hops, self.max_silent);
+        // 值域由设置面板保证（失焦即夹紧回写），这里直接用
+        let (max_hops, max_silent) = (self.settings.max_hops, self.settings.max_silent);
         let port_raw: u16 = self.port.trim().parse().unwrap_or(0);
         let port = if self.proto == Protocol::Icmp { 0 } else { port_raw };
 
@@ -501,17 +460,22 @@ impl App {
         Some(render_report(cfg, summary, self.port_result.as_ref()))
     }
 
-    /// 把主题同步给窗口装饰（Windows 标题栏的明暗）。
+    /// 把设置里的主题同时应用到 egui 调色板与窗口装饰（Windows 标题栏明暗）。
     ///
-    /// `ctx.set_theme` 只改 egui 内部状态；原生标题栏是 DWM 画的，不跟它走。
-    /// 系统深色 + 应用浅色时，标题栏会一直黑着。这里发 viewport 命令，
-    /// egui-winit 会转成 `window.set_theme(..)`，winit 再调 DWM 重画标题栏。
-    fn sync_native_theme(&mut self, ctx: &egui::Context) {
-        if self.applied_theme == Some(self.theme_mode) {
+    /// 两件事必须一起做：`ctx.set_theme` 只改 egui 内部状态，原生标题栏是 DWM
+    /// 画的，不跟它走（系统深色 + 应用浅色时标题栏会一直黑着）；而只发 viewport
+    /// 命令又管不到自己的调色板。
+    ///
+    /// 在 `update()` 开头调用、而不是在设置面板里当场改，这样一帧之内所有面板
+    /// 用的是同一个调色板，不会出现"主界面还是旧色、弹层已换新色"的错位。
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let mode = self.settings.theme;
+        if self.applied_theme == Some(mode) {
             return;
         }
-        self.applied_theme = Some(self.theme_mode);
-        let native = match self.theme_mode {
+        self.applied_theme = Some(mode);
+        ctx.set_theme(mode.preference());
+        let native = match mode {
             ThemeMode::System => egui::SystemTheme::SystemDefault,
             ThemeMode::Light => egui::SystemTheme::Light,
             ThemeMode::Dark => egui::SystemTheme::Dark,
@@ -519,16 +483,74 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(native));
     }
 
+    /// 设置面板。改动即时生效，值一变就落盘——四个都是无副作用的偏好项，
+    /// 改错再改回来即可，所以没有「确定 / 取消」。
+    fn settings_panel(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let p = *theme::current(ctx);
+        let running = self.running;
+        let before = self.settings;
+
+        let resp = egui::Modal::new(egui::Id::new("settings_modal"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(settings::frame(&p))
+            .show(ctx, |ui| {
+                settings::ui(
+                    ui,
+                    &p,
+                    &mut self.settings,
+                    &mut self.hops_buf,
+                    &mut self.silent_buf,
+                    running,
+                )
+            });
+
+        // should_close 内部会消费 Esc，所以只能调一次；先取它再取 inner，
+        // 反过来会把 resp 部分移走，借用检查不过
+        let escaped = resp.should_close();
+        let out = resp.inner;
+
+        if out.reset {
+            self.settings = Settings::default();
+            self.hops_buf = self.settings.max_hops.to_string();
+            self.silent_buf = self.settings.max_silent.to_string();
+        }
+        if out.done || escaped {
+            // Esc / 点遮罩不会触发 lost_focus，这里补一次归一，
+            // 否则输入框里会留着 "abc" 这种非法文本，下次打开还在
+            settings::sync_num_field(
+                &mut self.hops_buf,
+                &mut self.settings.max_hops,
+                parse_max_hops,
+            );
+            settings::sync_num_field(
+                &mut self.silent_buf,
+                &mut self.settings.max_silent,
+                parse_max_silent,
+            );
+            self.settings_open = false;
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+        if self.settings.proto != before.proto {
+            self.apply_settings_proto(self.settings.proto);
+        }
+        if self.settings != before {
+            self.settings.save();
+            // 主题的生效在下一帧开头（sync_theme），得主动要一帧
+            ctx.request_repaint();
+        }
+    }
+
     fn toolbar(&mut self, ctx: &egui::Context) {
         let p = *theme::current(ctx);
         let mut toggle = false;
         let mut pick: Option<Protocol> = None;
         let mut submit = false;
-        let mut theme_pick: Option<ThemeMode> = None;
+        let mut open_settings = false;
         let running = self.running;
         let proto = self.proto;
-        let mode = self.theme_mode;
-        let effective_is_dark = ctx.theme() == egui::Theme::Dark;
 
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
             left: 16,
@@ -600,74 +622,22 @@ impl App {
                         toggle = true;
                     }
 
-                    // 参数组：整组不能拆行，所以放不下时主动断到下一行。
-                    // `horizontal_wrapped` 会逐个 widget 判断换行，不管的话
-                    // 「静默」标签和它的输入框会被拆到两行去。
-                    let need = PARAM_GROUP_W + 8.0 + widgets::SWITCH_W;
-                    // 必须用 available_size_before_wrap：wrapping 布局下
-                    // available_width 返回的是整行宽度，判断永远为真。
-                    if ui.available_size_before_wrap().x < need {
-                        ui.end_row();
-                    }
-
-                    // 标签不可选中：否则 Ctrl+A 会把页面上的文字一起选中，
-                    // 出现「跳数」被刷成蓝色高亮这种莫名其妙的画面。
-                    ui.add(
-                        egui::Label::new(RichText::new("跳数").size(12.0).color(p.text_tertiary))
-                            .selectable(false),
-                    )
-                    .on_hover_text(format!(
-                        "最大跳数 {MAX_HOPS_MIN}–{MAX_HOPS_MAX}，失焦或回车生效"
-                    ));
-                    let hops_field =
-                        ui.add_enabled(!running, num_field(&mut self.max_hops_buf, "30"));
-                    // 只认 lost_focus：单行 TextEdit 收到回车会自己 surrender_focus，
-                    // 同一帧 lost_focus 已为真。这里绝不参与 submit 判定，
-                    // 否则在参数框里按回车就会启动追踪。
-                    if hops_field.lost_focus() {
-                        sync_num_field(&mut self.max_hops_buf, &mut self.max_hops, parse_max_hops);
-                        // 归一发生在 TextEdit 已经绘制之后，得再要一帧才能把
-                        // 规范数字画出来，否则输入框会停在 "abc" 这种非法值上。
-                        ui.ctx().request_repaint();
-                    }
-
-                    ui.add(
-                        egui::Label::new(RichText::new("静默").size(12.0).color(p.text_tertiary))
-                            .selectable(false),
-                    )
-                    .on_hover_text(format!(
-                        "连续 {MAX_SILENT_MIN}–{MAX_SILENT_MAX} 跳无应答即停止"
-                    ));
-                    let silent_field =
-                        ui.add_enabled(!running, num_field(&mut self.max_silent_buf, "6"));
-                    if silent_field.lost_focus() {
-                        sync_num_field(
-                            &mut self.max_silent_buf,
-                            &mut self.max_silent,
-                            parse_max_silent,
-                        );
-                        ui.ctx().request_repaint();
-                    }
-
-                    // 右侧：太阳/月亮主题滑块
+                    // 右端：设置入口。主题、最大跳数、连续无应答阈值都收进了面板，
+                    // 工具栏因此只剩「目标 · 端口 · 协议 · 开始」这组常用控件，
+                    // 620px 最小窗也不会折行。
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            if let Some(m) =
-                                widgets::theme_switch(ui, &p, mode, effective_is_dark)
-                            {
-                                theme_pick = Some(m);
+                            if widgets::settings_button(ui, &p) {
+                                open_settings = true;
                             }
                         },
                     );
                 });
             });
 
-        if let Some(m) = theme_pick {
-            self.theme_mode = m;
-            ctx.set_theme(m.preference());
-            // set_theme 只改 options，不会自己触发出帧
-            ctx.request_repaint();
+        if open_settings {
+            self.settings_open = true;
         }
         if let Some(new_proto) = pick {
             self.set_proto(new_proto);
@@ -696,7 +666,7 @@ impl App {
             .last_cfg
             .as_ref()
             .map(|c| c.max_hops)
-            .unwrap_or(self.max_hops);
+            .unwrap_or(self.settings.max_hops);
         let can_copy = self.report_text().is_some();
         let copied = self
             .copied_at
@@ -889,88 +859,37 @@ impl eframe::App for App {
         self.maybe_auto_run();
 
         self.poll(ctx);
-        self.sync_native_theme(ctx);
+        self.sync_theme(ctx);
         self.toolbar(ctx);
         self.status_bar(ctx);
         self.table(ctx);
+        self.settings_panel(ctx);
+    }
+
+    /// 点 X / Alt+F4 退出时的兜底。主路径是「设置一改就写盘」，这里只是把
+    /// 万一没写成功的再补一次。
+    ///
+    /// 注意不能指望 `App::save()`：那个回调只在 `persistence` 特性下才会被调，
+    /// 本 crate 为了保持零依赖没开。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.save();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// 输超范围就夹到边界，缓冲也重写成规范数字。
+    /// 工具栏首行在最小窗口下也放得下：目标框 236、端口 76、协议 76（ICMP 最宽）、
+    /// 开始按钮 84、齿轮 32，再加 4 处 8px 间距。
     #[test]
-    fn sync_clamps_out_of_range() {
-        let mut buf = "999".to_string();
-        let mut v = 30u8;
-        sync_num_field(&mut buf, &mut v, parse_max_hops);
-        assert_eq!(v, MAX_HOPS_MAX, "999 应夹到上界");
-        assert_eq!(buf, "64");
-    }
-
-    /// 非数字保留上一次的合法值——注意是"上一次"，不是默认值。
-    #[test]
-    fn sync_reverts_junk() {
-        let mut buf = "abc".to_string();
-        let mut v = 40u8;
-        sync_num_field(&mut buf, &mut v, parse_max_hops);
-        assert_eq!(v, 40, "非法输入必须保留旧值而不是回默认 30");
-        assert_eq!(buf, "40");
-    }
-
-    #[test]
-    fn sync_reverts_empty() {
-        let mut buf = String::new();
-        let mut v = 6u8;
-        sync_num_field(&mut buf, &mut v, parse_max_silent);
-        assert_eq!((v, buf.as_str()), (6, "6"));
-    }
-
-    #[test]
-    fn sync_clamps_zero_to_min() {
-        let mut buf = "0".to_string();
-        let mut v = 6u8;
-        sync_num_field(&mut buf, &mut v, parse_max_silent);
-        assert_eq!((v, buf.as_str()), (MAX_SILENT_MIN, "1"));
-    }
-
-    #[test]
-    fn commit_rejects_junk() {
-        let err = parse_params("abc", "6").unwrap_err();
-        assert!(err.contains("1–64"), "提示应带上范围：{err}");
-        let err = parse_params("30", "abc").unwrap_err();
-        assert!(err.contains("1–20"), "提示应带上范围：{err}");
-        assert_eq!(parse_params(" 999 ", "100"), Ok((MAX_HOPS_MAX, MAX_SILENT_MAX)));
-    }
-
-    /// 760px 首行预算：内容宽 728 减去目标框 236、端口 76、
-    /// 协议 70（最小）与开始按钮 84，再加 4 处 8px 间距。
-    /// 剩下的必须装得下「间距 + 参数组 + 间距 + 主题开关」，两种 ComboBox 宽度都要过。
-    #[test]
-    fn param_group_fits_default_row() {
-        const CONTENT_760: f32 = 728.0;
-        const FIXED: f32 = 236.0 + 8.0 + 76.0 + 8.0 + 8.0 + 84.0;
-        let need = 8.0 + PARAM_GROUP_W + 8.0 + widgets::SWITCH_W;
-        for combo_w in [70.0_f32, 76.0] {
-            let left = CONTENT_760 - FIXED - combo_w;
+    fn toolbar_fits_min_width() {
+        const FIXED: f32 = 236.0 + 76.0 + 76.0 + 84.0 + 32.0 + 4.0 * 8.0;
+        // (内容宽, 至少要剩多少) —— 620 最小窗不能折行，760 下要留出右端余地
+        for (content_w, min_left) in [(588.0_f32, 0.0_f32), (728.0, 150.0)] {
+            let left = content_w - FIXED;
             assert!(
-                need <= left,
-                "ComboBox={combo_w} 时参数组放不下：需要 {need}，只剩 {left}"
+                left >= min_left,
+                "内容宽 {content_w} 时只剩 {left}，至少要 {min_left}"
             );
         }
-    }
-
-    /// 620px 最小窗必须折行，折行判断的阈值就用这条钉住。
-    #[test]
-    fn param_group_requires_break_at_min_width() {
-        const CONTENT_620: f32 = 588.0;
-        const FIXED: f32 = 236.0 + 8.0 + 76.0 + 8.0 + 8.0 + 84.0;
-        let left = CONTENT_620 - FIXED - 70.0;
-        assert!(
-            8.0 + PARAM_GROUP_W + 8.0 + widgets::SWITCH_W > left,
-            "620px 下应该折行，但算出来放得下（剩 {left}）"
-        );
     }
 }

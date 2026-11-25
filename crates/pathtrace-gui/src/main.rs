@@ -7,6 +7,7 @@
 mod app;
 mod font;
 mod scale;
+mod settings;
 mod theme;
 mod widgets;
 #[cfg(debug_assertions)]

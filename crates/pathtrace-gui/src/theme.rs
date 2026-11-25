@@ -91,8 +91,8 @@ pub const DARK: Palette = Palette {
     bad_text: Color32::from_rgb(0xF8, 0x71, 0x71),
 };
 
-/// 用户在工具栏上选的主题。
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 用户选的主题。持久化到 settings.ini，所以 `parse` 不能只在 debug 下可用。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeMode {
     System,
     Light,
@@ -108,8 +108,17 @@ impl ThemeMode {
         }
     }
 
-    /// 仅调试用：`PATHTRACE_THEME=light|dark|system` 强制主题。
-    #[cfg(debug_assertions)]
+    /// 写配置用的规范名。与 `parse` 严格互为逆运算。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    /// 读配置 / `PATHTRACE_THEME=light|dark|system` 共用。
+    /// `auto` 是历史别名，保留以免旧配置文件失效。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "system" | "auto" => Some(ThemeMode::System),
@@ -208,4 +217,24 @@ pub fn apply_typography(style: &mut egui::Style) {
         (TextStyle::Monospace, FontId::monospace(15.0)),
     ]
     .into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThemeMode;
+
+    #[test]
+    fn theme_mode_round_trips() {
+        for m in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemeMode::parse(m.as_str()), Some(m));
+        }
+    }
+
+    #[test]
+    fn theme_mode_parse_is_forgiving() {
+        assert_eq!(ThemeMode::parse("  LIGHT "), Some(ThemeMode::Light));
+        // 历史别名：旧配置文件里可能还写着 auto
+        assert_eq!(ThemeMode::parse("auto"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("purple"), None);
+    }
 }
