@@ -8,18 +8,33 @@ use egui::{Color32, RichText};
 
 use pathtrace_core::engine::{run_trace, CancelToken};
 use pathtrace_core::model::{HopResult, Protocol, TraceConfig, TraceEvent, TraceSummary};
-use pathtrace_core::portprobe::{test_port, PortTestResult};
+use pathtrace_core::portprobe::{test_port, PortTestResult, PortVerdict};
 use pathtrace_core::report::{conclusion, render_report};
 use pathtrace_core::util;
 
 use crate::font;
+use crate::scale;
+use crate::theme::{self, Palette, ThemeMode};
+use crate::widgets;
 
+/// 状态色来源，避免在绘制处散落魔数。
 #[derive(Clone, Copy, PartialEq)]
 enum Tone {
     Ok,
     Warn,
     Bad,
     Info,
+}
+
+impl Tone {
+    fn color(self, p: &Palette) -> Color32 {
+        match self {
+            Tone::Ok => p.ok_text,
+            Tone::Warn => p.warn_text,
+            Tone::Bad => p.bad_text,
+            Tone::Info => p.text_secondary,
+        }
+    }
 }
 
 enum Msg {    Started(TraceConfig),
@@ -43,6 +58,10 @@ pub struct App {
     error: Option<String>,
     is_admin: bool,
     copied_at: Option<Instant>,
+    /// 当前主题选择（自动 / 浅色 / 深色）。
+    theme_mode: ThemeMode,
+    /// 延迟条比例尺上限（毫秒）。一次追踪内单调递增，避免条形来回缩水。
+    scale_max: f32,
     #[cfg(debug_assertions)]
     auto_done: bool,
 }
@@ -50,7 +69,18 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         font::install(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        theme::install(&cc.egui_ctx);
+
+        // 调试用：PATHTRACE_THEME=light|dark|system 强制主题，方便无头截图比对
+        #[cfg(debug_assertions)]
+        let theme_mode = std::env::var("PATHTRACE_THEME")
+            .ok()
+            .and_then(|v| ThemeMode::parse(&v))
+            .unwrap_or(ThemeMode::System);
+        #[cfg(not(debug_assertions))]
+        let theme_mode = ThemeMode::System;
+
+        cc.egui_ctx.set_theme(theme_mode.preference());
 
         Self {
             host: String::new(),
@@ -66,6 +96,8 @@ impl App {
             error: None,
             is_admin: util::is_elevated(),
             copied_at: None,
+            theme_mode,
+            scale_max: 20.0,
             #[cfg(debug_assertions)]
             auto_done: false,
         }
@@ -94,6 +126,80 @@ impl App {
         self.start();
     }
 
+    /// 仅调试：`PATHTRACE_DEMO=1` 注入一组假数据。
+    ///
+    /// 真实网络常常只有第 1 跳能应答，没法验证条形、抖动拖尾、无应答占位这些
+    /// 渲染分支，改配色和间距时也不方便反复跑真网络。仅 debug 构建编译进去。
+    #[cfg(debug_assertions)]
+    fn maybe_load_demo(&mut self) {
+        if std::env::var_os("PATHTRACE_DEMO").is_none() || !self.hops.is_empty() {
+            return;
+        }
+        use pathtrace_core::model::ProbeStatus;
+        use std::net::Ipv4Addr;
+
+        let make = |hop: u8, ip: Option<&str>, rtts: [Option<f32>; 3]| -> HopResult {
+            let addr = ip.map(|s| s.parse::<Ipv4Addr>().unwrap());
+            let durations: Vec<Option<Duration>> = rtts
+                .iter()
+                .map(|r| r.map(|ms| Duration::from_secs_f32(ms / 1000.0)))
+                .collect();
+            let ok: Vec<f32> = rtts.iter().flatten().copied().collect();
+            let statuses = rtts
+                .iter()
+                .map(|r| {
+                    if r.is_some() {
+                        ProbeStatus::TimeExceeded
+                    } else {
+                        ProbeStatus::Timeout
+                    }
+                })
+                .collect();
+            HopResult {
+                hop,
+                addr,
+                rtts: durations,
+                statuses,
+                sent: 3,
+                recv: ok.len() as u32,
+                avg_ms: if ok.is_empty() {
+                    None
+                } else {
+                    Some(ok.iter().sum::<f32>() / ok.len() as f32)
+                },
+                reached_target: false,
+                notes: Vec::new(),
+            }
+        };
+
+        self.host = "34.0.224.125".to_string();
+        self.proto = Protocol::Tcp;
+        self.port = "443".to_string();
+        self.hops = vec![
+            make(1, Some("192.168.100.254"), [Some(1.8), Some(2.1), Some(2.0)]),
+            make(2, Some("10.10.0.1"), [Some(4.9), Some(5.2), Some(5.3)]),
+            make(3, Some("172.16.4.9"), [Some(11.2), Some(13.6), Some(12.6)]),
+            make(4, Some("34.0.224.125"), [Some(28.1), Some(31.2), Some(29.4)]),
+            make(5, None, [None, None, None]),
+            make(6, None, [None, None, None]),
+        ];
+        self.scale_max = scale::nice_ceiling(31.2);
+        let target: Ipv4Addr = "34.0.224.125".parse().unwrap();
+        self.last_cfg = Some(TraceConfig::new("34.0.224.125", target, Protocol::Tcp));
+        self.summary = Some(TraceSummary {
+            hops: self.hops.clone(),
+            target_reached: false,
+            last_responder: Some((4, target)),
+            cancelled: false,
+            responsive_hops: 4,
+        });
+        self.port_result = Some(PortTestResult {
+            verdict: PortVerdict::Timeout,
+            elapsed: Duration::from_secs(3),
+            detail: "连接超时".to_string(),
+        });
+    }
+
     fn set_proto(&mut self, p: Protocol) {
         if self.running || self.proto == p {
             return;
@@ -119,6 +225,7 @@ impl App {
         self.port_result = None;
         self.error = None;
         self.copied_at = None;
+        self.scale_max = 20.0;
         self.running = true;
 
         let (tx, rx) = channel();
@@ -177,7 +284,10 @@ impl App {
         loop {
             match rx.try_recv() {
                 Ok(Msg::Started(cfg)) => self.last_cfg = Some(cfg),
-                Ok(Msg::Hop(h)) => self.hops.push(h),
+                Ok(Msg::Hop(h)) => {
+                    self.observe_scale(&h);
+                    self.hops.push(h);
+                }
                 Ok(Msg::Port(p)) => self.port_result = Some(p),
                 Ok(Msg::Finished(s)) => {
                     self.summary = Some(*s);
@@ -206,6 +316,49 @@ impl App {
         }
     }
 
+    /// 比例尺只放大不缩小：早期 2ms 的一跳不会因为后面出现 280ms 而反复变化。
+    fn observe_scale(&mut self, hop: &HopResult) {
+        let peak = hop
+            .rtts
+            .iter()
+            .flatten()
+            .map(|d| d.as_secs_f32() * 1000.0)
+            .fold(0.0f32, f32::max)
+            .max(hop.avg_ms.unwrap_or(0.0));
+        if peak > 0.0 {
+            self.scale_max = self.scale_max.max(scale::nice_ceiling(peak));
+        }
+    }
+
+    /// 结论条的状态色：到达=绿，中断/端口关=橙，失败=红。
+    fn tone(&self) -> Tone {
+        if self.error.is_some() {
+            return Tone::Bad;
+        }
+        let Some(s) = &self.summary else {
+            return Tone::Info;
+        };
+        if s.cancelled {
+            return Tone::Warn;
+        }
+        if s.target_reached {
+            return Tone::Ok;
+        }
+        if let Some(pr) = &self.port_result {
+            if pr.verdict.is_ok() {
+                Tone::Ok
+            } else if pr.verdict == PortVerdict::Refused {
+                Tone::Warn
+            } else {
+                Tone::Bad
+            }
+        } else if s.last_responder.is_some() {
+            Tone::Warn
+        } else {
+            Tone::Bad
+        }
+    }
+
     fn conclusion(&self) -> Option<String> {
         let cfg = self.last_cfg.as_ref()?;
         let summary = self.summary.as_ref()?;
@@ -219,67 +372,117 @@ impl App {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
+        let p = *theme::current(ctx);
         let mut toggle = false;
         let mut pick: Option<Protocol> = None;
         let mut submit = false;
+        let mut copy = false;
+        let mut theme_clicked = false;
         let running = self.running;
         let proto = self.proto;
+        let can_copy = self.report_text().is_some();
+        let copied = self
+            .copied_at
+            .map(|t| t.elapsed() < Duration::from_secs(2))
+            .unwrap_or(false);
+        let theme_label = format!("主题：{}", self.theme_mode.label());
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("目标 IP/域名");
-                let host = ui.add_sized(
-                    [206.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.host).hint_text("223.5.5.5 或 www.qq.com"),
-                );
-                if host.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit = true;
-                }
-
-                ui.label("端口");
-                if proto == Protocol::Icmp {
-                    // ICMP 探测不携带端口，用占位符避免误导
-                    let mut placeholder = String::new();
-                    ui.add_enabled_ui(false, |ui| {
-                        ui.add_sized(
-                            [52.0, 24.0],
-                            egui::TextEdit::singleline(&mut placeholder).hint_text("—"),
-                        );
-                    });
-                } else {
-                    ui.add_enabled_ui(!running, |ui| {
-                        ui.add_sized(
-                            [52.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.port).hint_text("443"),
-                        );
-                    });
-                }
-
-                egui::ComboBox::from_id_salt("protocol")
-                    .width(72.0)
-                    .selected_text(proto.as_str())
-                    .show_ui(ui, |ui| {
-                        for p in [Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
-                            if ui.selectable_label(proto == p, p.as_str()).clicked() {
-                                pick = Some(p);
-                            }
-                        }
-                    });
-
-                let label = if running { "停止" } else { "开始" };
-                if ui
-                    .add_sized([72.0, 26.0], egui::Button::new(RichText::new(label).size(14.0)))
-                    .clicked()
-                {
-                    toggle = true;
-                }
-            });
-            ui.add_space(6.0);
+        let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 12,
+            bottom: 10,
         });
 
-        if let Some(p) = pick {
-            self.set_proto(p);
+        egui::TopBottomPanel::top("toolbar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let host = ui.add(
+                        egui::TextEdit::singleline(&mut self.host)
+                            .hint_text("目标 IP 或域名")
+                            .desired_width(216.0)
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    );
+                    if host.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+
+                    // 端口：ICMP 探测不携带端口，用占位符避免误导
+                    if proto == Protocol::Icmp {
+                        let mut placeholder = String::new();
+                        ui.add_enabled_ui(false, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut placeholder)
+                                    .hint_text("—")
+                                    .desired_width(56.0)
+                                    .margin(egui::Margin::symmetric(10, 7)),
+                            );
+                        });
+                    } else {
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.port)
+                                    .hint_text("443")
+                                    .desired_width(56.0)
+                                    .margin(egui::Margin::symmetric(10, 7)),
+                            );
+                        });
+                    }
+
+                    egui::ComboBox::from_id_salt("protocol")
+                        .width(70.0)
+                        .selected_text(proto.as_str())
+                        .show_ui(ui, |ui| {
+                            for cand in [Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
+                                if ui.selectable_label(proto == cand, cand.as_str()).clicked() {
+                                    pick = Some(cand);
+                                }
+                            }
+                        });
+
+                    let (label, fill) = if running {
+                        ("停止", p.bad)
+                    } else {
+                        ("开始", p.accent)
+                    };
+                    if ui.add(widgets::primary_button(&p, label, fill)).clicked() {
+                        toggle = true;
+                    }
+
+                    // 右侧：主题切换 + 复制结果
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add(egui::Button::new(
+                                    RichText::new(&theme_label).size(14.0),
+                                ))
+                                .on_hover_text("切换 自动 / 浅色 / 深色")
+                                .clicked()
+                            {
+                                theme_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(can_copy, egui::Button::new("复制结果"))
+                                .clicked()
+                            {
+                                copy = true;
+                            }
+                            if copied {
+                                ui.label(RichText::new("已复制").color(p.ok_text).size(13.0));
+                            }
+                        },
+                    );
+                });
+            });
+
+        if theme_clicked {
+            self.theme_mode = self.theme_mode.next();
+            ctx.set_theme(self.theme_mode.preference());
+        }
+        if let Some(new_proto) = pick {
+            self.set_proto(new_proto);
         }
         if toggle {
             if running {
@@ -290,102 +493,6 @@ impl App {
         } else if submit && !running {
             self.start();
         }
-    }
-
-    fn status_bar(&mut self, ctx: &egui::Context) {
-        let conclusion = self.conclusion();
-        let can_copy = conclusion.is_some();
-        let mut copy = false;
-        let error = self.error.clone();
-        let running = self.running;
-        let hops = self.hops.len();
-        let is_admin = self.is_admin;
-        let proto = self.proto;
-        let copied = self
-            .copied_at
-            .map(|t| t.elapsed() < Duration::from_secs(2))
-            .unwrap_or(false);
-
-        // 结论配色：到达 = 绿，部分到达/未达端口 = 橙，失败 = 红
-        let tone = if error.is_some() {
-            Tone::Bad
-        } else if let Some(s) = &self.summary {
-            if s.cancelled {
-                Tone::Warn
-            } else if s.target_reached {
-                Tone::Ok
-            } else if let Some(p) = &self.port_result {
-                if p.verdict.is_ok() {
-                    Tone::Ok
-                } else if p.verdict == pathtrace_core::portprobe::PortVerdict::Refused {
-                    Tone::Warn
-                } else {
-                    Tone::Bad
-                }
-            } else if s.last_responder.is_some() {
-                Tone::Warn
-            } else {
-                Tone::Bad
-            }
-        } else {
-            Tone::Info
-        };
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let (text, color) = if let Some(err) = &error {
-                    (format!("错误：{err}"), Color32::from_rgb(180, 30, 30))
-                } else if let Some(c) = &conclusion {
-                    let color = match tone {
-                        Tone::Ok => Color32::from_rgb(0, 130, 60),
-                        Tone::Warn => Color32::from_rgb(200, 120, 0),
-                        Tone::Bad => Color32::from_rgb(180, 30, 30),
-                        Tone::Info => ui.visuals().text_color(),
-                    };
-                    (c.clone(), color)
-                } else if running {
-                    (
-                        format!("追踪中…（已完成 {hops} 跳）"),
-                        ui.visuals().text_color(),
-                    )
-                } else {
-                    (
-                        "输入目标后点击「开始」".to_string(),
-                        ui.visuals().weak_text_color(),
-                    )
-                };
-
-                ui.label(RichText::new(text).color(color).size(14.0));
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(can_copy, egui::Button::new("复制结果"))
-                        .clicked()
-                    {
-                        copy = true;
-                    }
-                    if copied {
-                        ui.label(
-                            RichText::new("已复制")
-                                .color(Color32::from_rgb(0, 130, 60))
-                                .size(12.0),
-                        );
-                    }
-                });
-            });
-
-            if !is_admin && proto != Protocol::Icmp {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("非管理员运行：TCP/UDP 需要管理员权限")
-                        .color(ui.visuals().weak_text_color())
-                        .size(11.0),
-                );
-            }
-            ui.add_space(4.0);
-        });
-
         if copy {
             if let Some(text) = self.report_text() {
                 ctx.copy_text(text);
@@ -394,65 +501,131 @@ impl App {
         }
     }
 
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let p = *theme::current(ctx);
+        let conclusion = self.conclusion();
+        let error = self.error.clone();
+        let running = self.running;
+        let hops = self.hops.len();
+        let is_admin = self.is_admin;
+        let proto = self.proto;
+        let tone = self.tone();
+
+        let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 10,
+            bottom: 12,
+        });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(frame)
+            .show(ctx, |ui| {
+                let (text, color) = if let Some(err) = &error {
+                    (format!("错误：{err}"), p.bad_text)
+                } else if let Some(c) = &conclusion {
+                    (c.clone(), tone.color(&p))
+                } else if running {
+                    (
+                        format!("追踪中…（已完成 {hops} 跳）"),
+                        p.text_secondary,
+                    )
+                } else {
+                    (
+                        "输入目标后点击「开始」".to_string(),
+                        p.text_tertiary,
+                    )
+                };
+
+                ui.horizontal(|ui| {
+                    widgets::status_dot(ui, color);
+                    ui.label(RichText::new(text).color(color).size(16.0));
+
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if error.is_none() && conclusion.is_some() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {} 跳",
+                                        proto.as_str(),
+                                        hops
+                                    ))
+                                    .color(p.text_tertiary)
+                                    .size(13.0),
+                                );
+                            }
+                        },
+                    );
+                });
+
+                if !is_admin && proto != Protocol::Icmp {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("非管理员运行：TCP/UDP 需要管理员权限")
+                            .color(p.warn_text)
+                            .size(13.0),
+                    );
+                }
+            });
+    }
+
     fn table(&mut self, ctx: &egui::Context) {
+        let p = *theme::current(ctx);
         let last_responder = self
             .summary
             .as_ref()
             .and_then(|s| s.last_responder.map(|(hop, _)| hop));
-        let target_reached = self.summary.as_ref().map(|s| s.target_reached);
+        let reached = self
+            .summary
+            .as_ref()
+            .map(|s| s.target_reached)
+            .unwrap_or(false);
         let finished = self.summary.is_some();
+        let scale_max = self.scale_max;
+        let hops = &self.hops;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let text_color = ui.visuals().text_color();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("hops")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([18.0, 5.0])
-                        .min_col_width(72.0)
-                        .show(ui, |ui| {
-                            for title in ["Hop", "IP", "Avg(ms)", "Recv"] {
-                                ui.label(RichText::new(title).strong().size(13.0));
-                            }
-                            ui.end_row();
+        let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 0,
+            bottom: 4,
+        });
 
-                            for hop in &self.hops {
-                                let is_last_responder = finished
-                                    && !target_reached.unwrap_or(false)
-                                    && last_responder == Some(hop.hop);
-                                let (color, strong) = if hop.reached_target {
-                                    (Color32::from_rgb(0, 130, 60), true)
-                                } else if hop.addr.is_none() {
-                                    (Color32::from_gray(165), false)
-                                } else if is_last_responder {
-                                    (Color32::from_rgb(200, 120, 0), false)
-                                } else {
-                                    (text_color, false)
-                                };
-
-                                let ip = hop
-                                    .addr
-                                    .map(|a| a.to_string())
-                                    .unwrap_or_else(|| "*".to_string());
-
-                                let cell = |text: String| {
-                                    let mut t = RichText::new(text).color(color).monospace();
-                                    if strong {
-                                        t = t.strong();
-                                    }
-                                    t
-                                };
-
-                                ui.label(cell(hop.hop.to_string()));
-                                ui.label(cell(ip));
-                                ui.label(cell(hop.avg_label()));
-                                ui.label(cell(hop.recv_label()));
-                                ui.end_row();
-                            }
-                        });
-                });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            // 卡片贴合内容高度：跳数少时不留一大片空洞，跳数多时由 ScrollArea 封顶
+            let rows_budget =
+                (ui.available_height() - widgets::HEADER_H - 24.0).max(widgets::ROW_H * 3.0);
+            widgets::card_frame(&p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add_space(4.0);
+                widgets::table_header(ui, &p, scale_max);
+                egui::ScrollArea::vertical()
+                    .max_height(rows_budget)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if hops.is_empty() {
+                            ui.add_space(20.0);
+                            ui.label(
+                                RichText::new("暂无数据")
+                                    .color(p.text_tertiary)
+                                    .size(15.0),
+                            );
+                        }
+                        for hop in hops {
+                            widgets::hop_row(
+                                ui,
+                                &p,
+                                hop,
+                                scale_max,
+                                last_responder,
+                                finished,
+                                reached,
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+            });
         });
     }
 }
@@ -461,6 +634,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(debug_assertions)]
         crate::shot::maybe_capture(ctx);
+        #[cfg(debug_assertions)]
+        self.maybe_load_demo();
         #[cfg(debug_assertions)]
         self.maybe_auto_run();
 
