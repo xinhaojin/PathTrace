@@ -1,0 +1,107 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（例如 v0.1.0），会按该 tag 的提交构建"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # LTO + codegen-units=1 下增量编译没有意义，反而会撑爆缓存
+  CARGO_INCREMENTAL: "0"
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          # 手工触发时按 tag 构建，而不是默认分支——否则二进制与 tag 对不上
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: 校验 tag 与 Cargo 版本一致
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "tag=$TAG workspace.version=$ver"
+          test "v$ver" = "$TAG" || {
+            echo "::error::tag $TAG 与 Cargo.toml 的 v$ver 不一致"
+            exit 1
+          }
+
+      - name: 安装 Rust（stable / msvc）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 缓存 cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # 注意：不要在这里设 RUSTFLAGS，会整体覆盖 .cargo/config.toml 里的 +crt-static
+      - name: 单元测试
+        run: cargo test --workspace --locked
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - name: 生成 SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @("target/release/pathtrace.exe", "target/release/pathtrace-cli.exe")
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "缺少产物：$f" }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $f -Leaf)"
+          }
+          # 必须 UTF-8 无 BOM + LF，否则 `sha256sum -c` 会报格式错误
+          [IO.File]::WriteAllText(
+            "$PWD/SHA256SUMS.txt",
+            ($lines -join "`n") + "`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Get-Content -LiteralPath SHA256SUMS.txt
+
+      - name: 创建或更新 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(
+            target/release/pathtrace.exe
+            target/release/pathtrace-cli.exe
+            SHA256SUMS.txt
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 重跑：只覆盖资产，不动已发布的说明
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" --verify-tag \
+              --title "PathTrace $TAG" \
+              --notes-file .github/release-notes.md \
+              "${files[@]}"
+          fi
