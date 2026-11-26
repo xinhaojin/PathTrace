@@ -5,6 +5,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(any(debug_assertions, test))]
+mod demo;
 mod font;
 mod scale;
 mod settings;

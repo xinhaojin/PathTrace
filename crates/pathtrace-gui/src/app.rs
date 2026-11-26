@@ -156,7 +156,7 @@ impl App {
         self.start();
     }
 
-    /// 仅调试：`PATHTRACE_DEMO=1` 注入一组假数据。
+    /// 仅调试：`PATHTRACE_DEMO=1` 注入一组假数据（数据本身见 [`crate::demo`]）。
     ///
     /// 真实网络常常只有第 1 跳能应答，没法验证条形、抖动拖尾、无应答占位这些
     /// 渲染分支，改配色和间距时也不方便反复跑真网络。仅 debug 构建编译进去。
@@ -165,44 +165,8 @@ impl App {
         if std::env::var_os("PATHTRACE_DEMO").is_none() || !self.hops.is_empty() {
             return;
         }
-        use pathtrace_core::model::ProbeStatus;
-        use std::net::Ipv4Addr;
-
-        let make = |hop: u8, ip: Option<&str>, rtts: [Option<f32>; 3]| -> HopResult {
-            let addr = ip.map(|s| s.parse::<Ipv4Addr>().unwrap());
-            let durations: Vec<Option<Duration>> = rtts
-                .iter()
-                .map(|r| r.map(|ms| Duration::from_secs_f32(ms / 1000.0)))
-                .collect();
-            let ok: Vec<f32> = rtts.iter().flatten().copied().collect();
-            let statuses = rtts
-                .iter()
-                .map(|r| {
-                    if r.is_some() {
-                        ProbeStatus::TimeExceeded
-                    } else {
-                        ProbeStatus::Timeout
-                    }
-                })
-                .collect();
-            HopResult {
-                hop,
-                addr,
-                rtts: durations,
-                statuses,
-                sent: 3,
-                recv: ok.len() as u32,
-                avg_ms: if ok.is_empty() {
-                    None
-                } else {
-                    Some(ok.iter().sum::<f32>() / ok.len() as f32)
-                },
-                reached_target: false,
-                notes: Vec::new(),
-            }
-        };
-
-        self.host = "34.0.224.125".to_string();
+        let target: std::net::Ipv4Addr = "34.0.224.125".parse().unwrap();
+        self.host = target.to_string();
         // 协议可覆盖：ComboBox 的宽度随文本变化（ICMP 比 TCP 宽约 6px），
         // 而工具栏首行余量只有 8–30px，折行与否必须三种协议都截一张核对。
         self.proto = std::env::var("PATHTRACE_PROTO")
@@ -216,14 +180,7 @@ impl App {
         };
         // 演示数据也当作已提权，免得文档截图里多出一条 debug 构建才有的权限提示
         self.is_admin = true;
-        let mut hops = vec![
-            make(1, Some("192.168.100.254"), [Some(1.8), Some(2.1), Some(2.0)]),
-            make(2, Some("10.10.0.1"), [Some(4.9), Some(5.2), Some(5.3)]),
-            make(3, Some("172.16.4.9"), [Some(11.2), Some(13.6), Some(12.6)]),
-            make(4, Some("34.0.224.125"), [Some(28.1), Some(31.2), Some(29.4)]),
-            make(5, None, [None, None, None]),
-            make(6, None, [None, None, None]),
-        ];
+
         // 默认 14 跳正好铺满窗口（无滚动条，适合截图）；调大才会触发滚动，
         // 例如 PATHTRACE_DEMO_HOPS=26 用来验证表头对齐与自动贴底。
         let total: u8 = std::env::var("PATHTRACE_DEMO_HOPS")
@@ -231,22 +188,8 @@ impl App {
             .and_then(|s| s.parse().ok())
             .unwrap_or(14)
             .clamp(1, 30);
-        let answered = total.min(14);
-        // 14 跳之后开始无应答：验证中断行高亮与虚线占位
-        for h in 7..=total {
-            let ip = format!("203.0.{}.{}", h, 10 + h);
-            let base = 34.0 + f32::from(h) * 5.5;
-            hops.push(if h <= answered {
-                make(
-                    h,
-                    Some(&ip),
-                    [Some(base), Some(base * 1.35), Some(base * 0.9)],
-                )
-            } else {
-                make(h, None, [None, None, None])
-            });
-        }
-        self.hops = hops;
+        self.hops = crate::demo::hops(total, target);
+
         let peak = self.hops.iter().filter_map(|h| h.avg_ms).fold(0.0, f32::max);
         self.scale_max = scale::nice_ceiling(peak);
         let peak_jit = self
@@ -255,26 +198,23 @@ impl App {
             .filter_map(|h| h.jitter_pct())
             .fold(0.0, f32::max);
         self.jitter_max = scale::jitter_ceiling(peak_jit);
-        let target: Ipv4Addr = "34.0.224.125".parse().unwrap();
-        self.last_cfg = Some(TraceConfig::new("34.0.224.125", target, Protocol::Tcp));
-        let last_responder = self
-            .hops
-            .iter()
-            .rev()
-            .find(|h| h.addr.is_some())
-            .map(|h| (h.hop, h.addr.unwrap()));
-        let responsive_hops = self.hops.iter().filter(|h| h.addr.is_some()).count();
+
+        // 下面五个字段必须同帧一致：末跳是目标、确实到达、端口测试通过。
+        // 漏掉 target_reached 就会出现「整行变绿却写着不通」这种更费解的矛盾。
+        self.last_cfg = Some(TraceConfig::new(self.host.clone(), target, self.proto));
         self.summary = Some(TraceSummary {
             hops: self.hops.clone(),
-            target_reached: false,
-            last_responder,
+            target_reached: true,
+            last_responder: Some((total, target)),
             cancelled: false,
-            responsive_hops,
+            responsive_hops: self.hops.iter().filter(|h| h.addr.is_some()).count(),
         });
-        self.port_result = Some(PortTestResult {
-            verdict: PortVerdict::Timeout,
-            elapsed: Duration::from_secs(3),
-            detail: "连接超时".to_string(),
+        // 只有 TCP 才做端口连通性测试，与 start() 里的判断保持一致；
+        // 否则 ICMP/UDP 会凭空长出一句「:443 端口开放」。
+        self.port_result = (self.proto == Protocol::Tcp).then(|| PortTestResult {
+            verdict: PortVerdict::Open,
+            elapsed: Duration::from_secs_f32(0.0264),
+            detail: "TCP 三次握手成功".to_string(),
         });
     }
 
