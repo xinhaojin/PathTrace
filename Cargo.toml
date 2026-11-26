@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["xinhaojin"]
+repository = "https://github.com/xinhaojin/PathTrace"
+homepage = "https://github.com/xinhaojin/PathTrace"
 
 [workspace.dependencies]
 socket2 = "0.6"

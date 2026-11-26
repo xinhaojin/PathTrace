@@ -2,14 +2,12 @@
 
 Windows 上的极简 traceroute 图形工具。TCP / UDP / ICMP 三种探测，单文件 exe，无外部依赖。
 
-![浅色主题](docs/ui-light.png)
+<sub>Minimal traceroute GUI for Windows — TCP/UDP/ICMP probes, single portable .exe. Windows 10/11 x64 · IPv4 only · requires administrator.</sub>
 
-<details>
-<summary>深色主题</summary>
-
-![深色主题](docs/ui-dark.png)
-
-</details>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
+  <img src="docs/ui-light.png" alt="PathTrace 界面">
+</picture>
 
 ---
 
@@ -17,19 +15,47 @@ Windows 上的极简 traceroute 图形工具。TCP / UDP / ICMP 三种探测，�
 
 | 工具 | 问题 |
 |---|---|
-| `tracert.exe` | 只能 ICMP，且输出是纯文本 |
+| `tracert.exe` | 只有 ICMP 一种探测，不判断目标端口通不通，结果只能对着控制台逐跳读 |
 | NextTrace / NTrace-core | 功能全家桶：IP 归属地库、AS 拓扑、MTR 模式、七八种输出格式、地图渲染。做一次路径追踪要背上整个 Go 生态和几十 MB 数据 |
-| 各种 traceroute GUI 壳 | 大多只是拼命令行，或者依赖 WinPcap/Npcap 驱动做发包 |
+| 各种 traceroute GUI 壳 | 大多只是拼命令行，或者依赖 WinPcap / Npcap 驱动做发包 |
 
-PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些路由器、每一跳多快。** 核心逻辑约 2600 行 Rust，release 版是一个 exe。
+PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些路由器、每一跳多快。** 探测核心两千多行 Rust，release 版就是一个 exe。
 
 不是 NTrace-core 的 fork，是从探测层开始的重写。
 
 ---
 
+## 下载
+
+到 [Releases](https://github.com/xinhaojin/PathTrace/releases) 下载 `pathtrace.exe`，双击即用。不用安装，不依赖 .NET / VC++ 运行库。
+
+首次运行有三件事容易让人以为「这软件有问题」，其实都是预期行为：
+
+- **弹 UAC**：TCP / UDP 探测需要 WinDivert 网络驱动，必须提权，原因见下文「[工作原理](#工作原理)」。
+- **SmartScreen 提示「Windows 已保护你的电脑」**：exe 没有代码签名。点「更多信息」→「仍要运行」。
+- **杀软报警**：WinDivert 是内核驱动 + 网络旁路，行为特征和抓包工具一致，被启发式规则命中很正常，加白即可（见「[已知限制](#已知限制)」）。
+
+命令行版 `pathtrace-cli.exe` 在同一页面，0.5 MB，脚本和回归排查用。
+
+只支持 Windows 10 / 11 x64，只做 IPv4。
+
+---
+
+## 使用
+
+双击 `pathtrace.exe`，填目标，选协议，点「开始」。**在目标框或端口框里直接按 Enter 也会开始追踪。**
+
+exe 是 **windows 子系统**，启动后只有界面窗口，没有控制台黑框；致命错误（OpenGL / DX12 / Vulkan 全挂）改用系统对话框提示，不会出现「双击了但什么都没发生」。
+
+管理员权限走双层保障：清单里写死 `requireAdministrator`，进程创建时即提权；万一被某些启动器绕过清单，启动时还会用 `runas` 重新拉起自己（拒绝 UAC 则继续以当前权限运行，只是 TCP / UDP 探测会受限）。
+
+目标可以直接填域名，程序内部做 DNS 解析。
+
+---
+
 ## 特性
 
-- **三种探测协议**：TCP（默认 443）、UDP（默认 33434 起递增）、ICMP Echo
+- **三种探测协议**：TCP（默认 443）、UDP（默认 33434 起、每个探测递增）、ICMP Echo
 - **TCP 探测不需要发包驱动**：普通 socket + `IP_TTL` + 非阻塞 `connect()`，不伪造报文
 - **逐跳并行**：每跳同时发 3 个探测，取平均 RTT
 - **智能终止**：连续 N 跳无应答自动停，不会傻等到 30 跳（`N` 默认 6，设置里可调 1–20）
@@ -40,62 +66,47 @@ PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些�
 - **跟随系统 / 浅色 / 深色三态主题**，原生标题栏也跟着一起变
 - **中文界面**，单文件，双击即用
 
-### 设置
+---
 
-工具栏右上角的齿轮打开设置面板：最大跳数（1–64）、连续无响应跳数（1–20）、默认协议（启动时的初值，工具栏下拉仍可临时切换）、主题（跟随系统 / 浅色 / 深色）。改动即时生效，没有「确定 / 取消」。
+## 表格怎么读
 
-四项都存进 `%APPDATA%\PathTrace\settings.ini`，重启沿用；删掉这个文件就恢复默认（30 跳 / 6 跳静默 / TCP / 跟随系统）。写盘失败（只读目录、杀软拦截）会静默忽略，功能不受影响。
+五列：`HOP | 地址 | 收包 | 平均延迟 (ms) | 抖动`。要点只有四条：
 
-### 表格怎么读
+- **条色只表达延迟**，按绝对阈值分档，跨次可比：`<10ms` 绿、`<50ms` 靛蓝、`<150ms` 橙、`≥150ms` 红。
+- **状态不用条色表达**：到达目标的行整行变绿，中断跳整行变琥珀色，靠行底色、左侧竖条和文字色区分——否则会出现「橙条比蓝条短」这种颜色和长度互相打架的读法。
+- **两根条都按平方根映射**，不是线性：线性尺下 1ms 只占 0.4px，等于看不见；开方后 1ms 有 10px 左右。上限按本次追踪的峰值自适应，只增不减。
+- **抖动是相对抖动**（变异系数），`—` 表示有效样本不足 2 个。
 
-五列：`HOP | 地址 | 收包 | 平均延迟 (ms) | 抖动`。后两列各自带一根颜色条，条底下有一条淡色**底轨**表示满量程。
-
-**平均延迟**按绝对阈值取色，跨次追踪可比：`<10ms` 绿、`<50ms` 靛蓝、`<150ms` 橙、`≥150ms` 红。条色只反映延迟档位——到达目标的行整行变绿、中断跳（最后一个有应答的路由器）整行变琥珀色，这两种状态用行底色、左侧竖条和文字色表达，不会去改条的颜色（否则会出现"橙条比蓝条短"这种颜色与长度互相打架的读法）。
-
-**抖动**用的是**相对抖动**，也就是变异系数：
-
-```
-抖动% = 样本标准差(n−1) / max(平均 RTT, 5ms) × 100
-```
-
-不用方差是因为单位是 ms²，没法解读；不用极差（max−min）是因为三次探测里一个离群值就能把它带偏，而且极差随延迟放大——跨洋跳差 10ms 属正常、局域网跳差 10ms 已是异常，两者不该用同一把标尺。变异系数除以均值，自动做了这个归一化，几十毫秒的跳和几百毫秒的跳可以直接对照。
-
-分母的 5ms 地板是刻意的：1ms 量级的链路上，0.3ms 的固有测量噪声除以 1ms 会得出 15% 的"抖动"，但那点波动完全无感。
-
-抖动色阶：`<8%` 绿、`<18%` 靛蓝、`<40%` 橙、`≥40%` 红。这三档是拿真实场景校准出来的——只有 3 个样本时变异系数的相对标准误约 ±40%，阈值若收紧到 2/5/15，那"局域网 1.0/1.2/0.9"（抖动只有 0.3ms）和"同城 28/31/29"（很稳）都会被判成橙色，整张表一路橙红，颜色就再也传不出信息了。
-
-有效样本少于 2 个（三次探测只回来一次）显示 `—` 加虚线：只有一个数据点无法定义抖动，不能显示 0%。
-
-两根条的长度都用**平方根**映射，不是线性。原因很直接：线性尺下 1ms 和 280ms 放在同一根满量程条里（默认窗口约 116px 宽），1ms 只占 0.4px，等于看不见；开方后 1ms 有 7px、280ms 仍是满宽，量级差异保留、小值也能辨认。上限按本次追踪的峰值自适应且只增不减，所以追踪过程中条不会来回缩水——精确数值永远看旁边的数字。
+公式、5ms 地板的来由、色阶为什么定在 8 / 18 / 40，都在 [docs/reading-the-table.md](docs/reading-the-table.md)。
 
 > 文本报告（复制出来的那份）仍是 `Hop / IP / Avg / Recv` 四列，不含抖动。
 
 ---
 
-## 使用
+## 设置
 
-双击 `pathtrace.exe`（会弹 UAC，原因见下文），填目标，选协议，点「开始」。**在目标框或端口框里直接按 Enter 也会开始追踪。**
+工具栏右上角的齿轮打开设置面板：最大跳数（1–64）、连续无响应跳数（1–20）、默认协议（启动时的初值，工具栏下拉仍可临时切换）、主题（跟随系统 / 浅色 / 深色）。改动即时生效，没有「确定 / 取消」。
 
-exe 是 **windows 子系统**，启动后只有界面窗口，不会附带控制台黑框；致命错误（比如 OpenGL / DX12 / Vulkan 全挂）改用系统对话框提示，不会再出现「双击了但什么都没发生」。
+四项都存进 `%APPDATA%\PathTrace\settings.ini`，重启沿用；删掉这个文件就恢复默认（30 跳 / 6 跳静默 / TCP / 跟随系统）。写盘失败（只读目录、杀软拦截）会静默忽略，功能不受影响。
 
-管理员权限走双层保障：应用清单里写死 `requireAdministrator`，进程创建时即提权；万一被某些启动器绕过清单，程序启动时还会自己用 `runas` 重新拉起自己（用户拒绝 UAC 则继续以当前权限运行，只是 TCP/UDP 探测会受限）。
+---
 
-目标可以直接填域名，程序内部做 DNS 解析。
-
-### 命令行（可选）
+## 命令行（可选）
 
 `pathtrace-cli.exe` 是开发期回归用的，和 GUI 共用同一套探测核心：
 
 ```
 pathtrace-cli trace 223.5.5.5                  # TCP 443
-pathtrace-cli trace www.qq.com -p icmp          # ICMP
-pathtrace-cli trace 1.1.1.1 -p udp -P 33434     # UDP 指定起始端口
+pathtrace-cli trace www.qq.com -p icmp          # ICMP，普通终端即可
+pathtrace-cli trace 1.1.1.1 -p udp -P 33434     # UDP 指定固定目标端口
 pathtrace-cli trace 8.8.8.8 -p tcp -P 53 -n 5   # 每跳 5 次探测
 pathtrace-cli trace 8.8.8.8 -o result.txt       # 结果同时落盘
 pathtrace-cli port-test 223.5.5.5 443           # 只测端口连通性
 ```
 
-选项：`-p/--proto` `-P/--port` `-m/--max-hops` `-n/--probes` `-t/--timeout` `--max-silent` `-o/--save`。其中 `-m` 范围 1–64、`--max-silent` 范围 1–20，越界会提示并按边界值继续（与界面同一套校验）。
+选项：`-p/--proto` `-P/--port` `-m/--max-hops` `-n/--probes` `-t/--timeout` `--max-silent` `-o/--save`。其中 `-m` 范围 1–64、`--max-silent` 范围 1–20，越界会提示并按边界值继续（与界面同一套校验）；`-t` 不指定时 TCP 用 1200ms、UDP / ICMP 用 1500ms。
+
+TCP / UDP 要在管理员终端里跑（需要 WinDivert）；ICMP 走 `IcmpSendEcho`，和 `tracert` 同一条路，**不需要提权**。
 
 ---
 
@@ -117,7 +128,7 @@ pathtrace-cli port-test 223.5.5.5 443           # 只测端口连通性
 
 **解法**：用 [WinDivert](https://reqrypt.org/windivert.html) 在**网络层**做旁路抓包（`WINDIVERT_LAYER_NETWORK` + SNIFF 模式），只过滤 `inbound and icmp and (icmp.Type == 3 or icmp.Type == 11)`。抓到之后，从 ICMP 载荷里取出「原始 IP 头 + L4 前 8 字节」，用 `(协议, 源端口)` 匹配到自己刚发出的那个探测——每个探测都绑了唯一源端口，所以能精确对上。
 
-所以准确的说法是：**TCP/UDP 探测本身不需要驱动，但要「看见」中途路由器回的拒绝报文，需要 WinDivert 驱动。**
+所以准确的说法是：**TCP / UDP 探测本身不需要驱动，但要「看见」中途路由器回的拒绝报文，需要 WinDivert 驱动。**
 
 WinDivert 的 dll 和 sys 被编进 exe，首次运行时释放到 `%LOCALAPPDATA%\PathTrace\windivert-2.2.2\`，之后每次启动零解压。这就是「单文件」的实现方式。
 
@@ -156,9 +167,37 @@ WinDivert 的 dll 和 sys 被编进 exe，首次运行时释放到 `%LOCALAPPDAT
 
 ---
 
+## 常见问题
+
+**全是 `*`，是程序坏了吗？**
+
+多数不是。很多路由器不回、或者限速回 ICMP Time Exceeded，路径照样是通的。先拿系统 `tracert` 打同一个目标对照：如果它也只看得到第 1 跳，那就是链路策略问题，换任何工具都一样。连续 N 跳没应答时 PathTrace 会提前收尾（`N` 默认 6，设置里可以调到 20，基本等于不提前收尾），不会让你干等满 30 跳。
+
+**第 1 跳之后就全断？**
+
+同上，也可能是探测包被丢。换协议再试：不少网络只放 TCP 443 出站，这时 TCP 模式能比 ICMP 走得更远；反过来，只放 ICMP 的网络要用 ICMP 模式。这就是默认提供三种协议的原因。
+
+**双击没反应？**
+
+最常见的原因是 UAC 被拒绝——清单要求提权，拒绝后进程会直接退出，看起来就是「什么都没发生」。其次是图形后端全挂（OpenGL / DX12 / Vulkan），这时会弹系统对话框说明原因。如果是从某个启动器里启动的，也可能被它吞掉了。
+
+**要另外装 WinPcap / Npcap 吗？**
+
+不用。WinDivert 的 dll 和 sys 已经编进 exe，首次运行释放到 `%LOCALAPPDATA%\PathTrace\windivert-2.2.2\`，之后不再解压。
+
+**命令行能不能不弹 UAC？**
+
+ICMP 模式可以：`pathtrace-cli trace 8.8.8.8 -p icmp` 不需要管理员。TCP / UDP 必须管理员，因为要看中间跳的报文只能靠 WinDivert，没有替代路径。
+
+**支持 Win7 / 32 位 / ARM64 吗？**
+
+都不支持，只有 Windows 10 / 11 x64。
+
+---
+
 ## 构建
 
-需要 Rust stable + MSVC 工具链。
+需要 Rust stable + MSVC 工具链 + Windows SDK（构建 GUI 时 `embed-resource` 要用 SDK 的 `rc.exe` 编译清单和图标）。
 
 ```bash
 cargo build --release -p pathtrace-gui   # -> target/release/pathtrace.exe
@@ -171,15 +210,14 @@ cargo build --release -p pathtrace-cli   # -> target/release/pathtrace-cli.exe
 
 | 文件 | 体积 | 说明 |
 |---|---|---|
-| `pathtrace.exe` | 6.6 MB | GUI，含内嵌的 WinDivert |
-| `pathtrace-cli.exe` | 0.5 MB | 命令行 |
+| `pathtrace.exe` | 6.7 MB | GUI，含内嵌的 WinDivert |
+| `pathtrace-cli.exe` | 0.5 MB | 命令行，同一套探测核心 |
 
-`dist/` 目录是给分发出的拷贝（已在 `.gitignore` 里排除）。
+`dist/` 目录是给分发出的拷贝（已在 `.gitignore` 里排除）。不放心二进制来源的话，按上面的命令自己编译，产物与 Release 完全一致。
 
 > 注：release 用 `panic = "unwind"` 而不是 `abort`。收包线程和逐跳探测线程都是独立 spawn 的，abort 会让任意一个线程的 panic 直接终结整个进程，`join()` 的兜底也就失效了。代价约 1.7 MB，值得。
 
 > 调试构建（`cargo build`）故意保留控制台子系统，方便看日志和 panic 信息；只有 release 是纯窗口。调试时若不想被 UAC 阻塞，可设环境变量 `PATHTRACE_NO_ELEVATE=1` 跳过主动提权（清单提权仍会生效）。
-
 
 ### 目录结构
 
@@ -199,18 +237,21 @@ crates/
     diag.rs           原始套接字能力自检
   pathtrace-cli/      命令行，调试与回归用
   pathtrace-gui/      egui 界面
-    theme.rs          浅/深两套调色板与样式注册
-    widgets.rs        自绘卡片、表格行、延迟/抖动条、齿轮与分段控件
+    app.rs            状态机与三块区域的组装
+    theme.rs          浅 / 深两套调色板与样式注册
+    widgets.rs        自绘卡片、表格行、延迟 / 抖动条、齿轮与分段控件
     settings.rs       设置面板 + settings.ini 读写（纯函数，带单测）
     scale.rs          平方根比例尺（纯函数，带单测）
-    app.rs            状态机与三块区域的组装
     font.rs           中文字体注入
+    shot.rs           截图钩子（调试用，PATHTRACE_SHOT）
+docs/
+  reading-the-table.md  颜色与抖动的完整算法说明
 ```
 
 ---
 
 ## 许可
 
-本项目代码 MIT。
+本项目代码 MIT，全文见 [LICENSE](LICENSE)。
 
-捆绑的 WinDivert 采用 LGPLv3 / GPLv2 双许可（本项目按 **LGPLv3** 使用），dll 与驱动**未做任何修改**，以独立文件形式在运行时释放并动态加载。许可证全文见 `crates/pathtrace-core/assets/LICENSE-WinDivert.txt`。
+捆绑的 WinDivert 采用 LGPLv3 / GPLv2 双许可（本项目按 **LGPLv3** 使用）。dll 与驱动**未做任何修改**，以独立文件形式在运行时释放并动态加载，不是静态链接进产物。许可证全文见 `crates/pathtrace-core/assets/LICENSE-WinDivert.txt`。

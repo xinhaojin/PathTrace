@@ -1,0 +1,11 @@
+* text=auto
+
+# 二进制资源：禁止任何换行或编码转换，否则 exe/dll 会被写坏
+*.exe   binary
+*.dll   binary
+*.sys   binary
+*.ico   binary
+*.png   binary
+*.bmp   binary
+*.lib   binary
+*.pdb   binary
