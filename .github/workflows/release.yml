@@ -71,7 +71,7 @@ jobs:
       - name: 生成 SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = @("target/release/pathtrace.exe", "target/release/pathtrace-cli.exe")
+          $files = @("target/release/PathTrace.exe", "target/release/pathtrace-cli.exe")
           $lines = foreach ($f in $files) {
             if (-not (Test-Path -LiteralPath $f)) { throw "缺少产物：$f" }
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(
-            target/release/pathtrace.exe
+            target/release/PathTrace.exe
             target/release/pathtrace-cli.exe
             SHA256SUMS.txt
           )

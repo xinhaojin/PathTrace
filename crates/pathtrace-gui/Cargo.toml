@@ -14,5 +14,5 @@ pathtrace-core = { path = "../pathtrace-core" }
 embed-resource = "3.0.12"
 
 [[bin]]
-name = "pathtrace"
+name = "PathTrace"
 path = "src/main.rs"

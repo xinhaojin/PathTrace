@@ -15,8 +15,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "PathTrace traceroute tool"
       VALUE "FileVersion", "0.1.0.0"
-      VALUE "InternalName", "pathtrace"
-      VALUE "OriginalFilename", "pathtrace.exe"
+      VALUE "InternalName", "PathTrace"
+      VALUE "OriginalFilename", "PathTrace.exe"
       VALUE "ProductName", "PathTrace"
       VALUE "ProductVersion", "0.1.0.0"
     END
