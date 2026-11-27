@@ -29,7 +29,7 @@ const IP_W: f32 = 140.0;
 /// 平均延迟数字槽宽（`120.25` 约 54px）。
 const NUM_W: f32 = 56.0;
 /// 表头「平均延迟 (ms)」的估算宽度：4 个 12px 汉字 48px + 空格与 `(ms)` 约 30px。
-/// 它右对齐到 `avg_right`，所以左缘要落在「收包」表头右缘之外。
+/// 它是这一列最宽的元素，列间距要按它留。
 const AVG_HEADER_W: f32 = 82.0;
 /// 抖动数字槽宽（`100.6%` 约 40px）。
 const JIT_NUM_W: f32 = 52.0;
@@ -38,7 +38,23 @@ const BAR_GAP: f32 = 6.0;
 /// 平均组与抖动组之间的间隙。
 const GROUP_GAP: f32 = 24.0;
 
+/// 各列「数据」的典型宽度，只用来让表头文字居中于数据之上。
+///
+/// 表头用的是 12px 比例字体、数据是 13/15px 等宽字体，两者宽度没有换算关系，
+/// 所以居中的基准必须取数据的宽度，而不是表头自身的宽度。等宽字体 15px 的
+/// 字符宽约 9px、13px 约 7.8px（Hack 的 advance 是 0.6em）。
+const HOP_TEXT_W: f32 = 12.0;
+const IP_TEXT_W: f32 = 108.0;
+const RECV_TEXT_W: f32 = 24.0;
+/// 平均延迟数字的典型宽度：`120.7` / `25.08` 都是 5 个等宽字符。
+/// 不能直接用槽宽 `NUM_W`——那按 6 字符留的，按它居中会让表头偏左半个字符。
+const AVG_TEXT_W: f32 = 44.0;
+const JIT_TEXT_W: f32 = 32.0;
+
 /// 行内各列的 x 坐标。表头与数据行共用，保证严格对齐。
+///
+/// 数据列沿用左/右锚点（数字右对齐才便于纵向比大小），表头则额外算出一个
+/// `*_center`：列名居中于该列数据之上，而不是贴着数据的某一侧。
 pub struct Columns {
     pub hop_x: f32,
     pub ip_x: f32,
@@ -51,6 +67,12 @@ pub struct Columns {
     /// 抖动值（兼表头）右对齐锚点。
     pub jit_right: f32,
     pub jit_bar: Rect,
+    /// 表头文字的水平中心点。
+    pub hop_center: f32,
+    pub ip_center: f32,
+    pub recv_center: f32,
+    pub avg_center: f32,
+    pub jit_center: f32,
 }
 
 /// 从左固定占位、让两根条平分剩余宽度，右端精确贴到 `right - PAD`。
@@ -61,8 +83,8 @@ pub fn columns(rect: Rect) -> Columns {
     let hop_x = left + 24.0;
     let ip_x = left + 56.0;
     let recv_right = ip_x + IP_W + 52.0;
-    // 表头「平均延迟 (ms)」右对齐到 avg_right，其左缘 = avg_right - AVG_HEADER_W
-    // 必须落在「收包」右缘之外，所以这里的间隙由表头宽度反推，另外再留 8px 呼吸。
+    // 平均延迟列与「收包」列之间必须容得下「平均延迟 (ms)」这个表头，
+    // 否则表头居中后左缘会压到「收包」。这里按表头宽度反推间隙，再留 8px 呼吸。
     let avg_num_x = recv_right + (AVG_HEADER_W + 8.0 - NUM_W);
     let avg_right = avg_num_x + NUM_W;
     let avg_bar_x = avg_right + BAR_GAP;
@@ -84,6 +106,11 @@ pub fn columns(rect: Rect) -> Columns {
         avg_bar: bar_at(avg_bar_x),
         jit_right,
         jit_bar: bar_at(jit_bar_x),
+        hop_center: hop_x + HOP_TEXT_W / 2.0,
+        ip_center: ip_x + IP_TEXT_W / 2.0,
+        recv_center: recv_right - RECV_TEXT_W / 2.0,
+        avg_center: avg_right - AVG_TEXT_W / 2.0,
+        jit_center: jit_right - JIT_TEXT_W / 2.0,
     }
 }
 
@@ -194,6 +221,10 @@ fn bar_dashed(painter: &egui::Painter, p: &Palette, rect: Rect) {
 
 /// 表头。`width` 由调用方给定，必须与数据行宽度一致——右侧滚动条出现时
 /// 内容区会变窄，若这里用 `available_width()` 就会和数据行错开。
+///
+/// 五个列名一律居中于各自列的数据之上：数据仍保持左/右对齐（数字右对齐才
+/// 便于纵向比大小），但列名贴着某一侧时会显得整个表头向左塌，尤其是
+/// 「平均延迟 (ms)」右对齐时左缘会多伸出半个词。
 pub fn table_header(ui: &mut Ui, p: &Palette, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_H), Sense::hover());
     let c = columns(rect);
@@ -202,36 +233,36 @@ pub fn table_header(ui: &mut Ui, p: &Palette, width: f32) {
     let painter = ui.painter();
 
     painter.text(
-        Pos2::new(c.hop_x, y),
-        Align2::LEFT_CENTER,
+        Pos2::new(c.hop_center, y),
+        Align2::CENTER_CENTER,
         "HOP",
         font.clone(),
         p.text_tertiary,
     );
     painter.text(
-        Pos2::new(c.ip_x, y),
-        Align2::LEFT_CENTER,
+        Pos2::new(c.ip_center, y),
+        Align2::CENTER_CENTER,
         "地址",
         font.clone(),
         p.text_tertiary,
     );
     painter.text(
-        Pos2::new(c.recv_right, y),
-        Align2::RIGHT_CENTER,
+        Pos2::new(c.recv_center, y),
+        Align2::CENTER_CENTER,
         "收包",
         font.clone(),
         p.text_tertiary,
     );
     painter.text(
-        Pos2::new(c.avg_right, y),
-        Align2::RIGHT_CENTER,
+        Pos2::new(c.avg_center, y),
+        Align2::CENTER_CENTER,
         "平均延迟 (ms)",
         font.clone(),
         p.text_tertiary,
     );
     painter.text(
-        Pos2::new(c.jit_right, y),
-        Align2::RIGHT_CENTER,
+        Pos2::new(c.jit_center, y),
+        Align2::CENTER_CENTER,
         "抖动",
         font,
         p.text_tertiary,
@@ -638,22 +669,57 @@ mod tests {
             assert!(c.jit_bar.width() >= 64.0, "row_w={row_w} 条被压得太窄");
             // 两根条等宽，视觉节奏一致
             assert!((c.avg_bar.width() - c.jit_bar.width()).abs() < 0.01);
-            // 「平均延迟 (ms)」右对齐到 avg_right，左缘不能压进「收包」表头
+            // 「平均延迟 (ms)」居中于数字槽，左缘不能压进「收包」表头
             assert!(
-                c.avg_right - AVG_HEADER_W >= c.recv_right + 8.0,
+                c.avg_center - AVG_HEADER_W / 2.0 >= c.recv_right + 8.0,
                 "row_w={row_w} 平均延迟表头与收包只隔 {}px",
-                c.avg_right - AVG_HEADER_W - c.recv_right
+                c.avg_center - AVG_HEADER_W / 2.0 - c.recv_right
             );
         }
+    }
+
+    /// 表头改居中后，五个列名之间仍然不能互相压住。
+    #[test]
+    fn header_centers_do_not_overlap() {
+        // 半宽按各自表头文字的宽度估算：HOP 12、两个汉字 12、平均延迟 (ms) 41
+        for row_w in [728.0_f32, 712.0, 588.0, 572.0] {
+            let c = cols(row_w);
+            assert!(
+                c.hop_center + 12.0 < c.ip_center - 12.0,
+                "row_w={row_w} HOP 压到地址"
+            );
+            assert!(
+                c.ip_center + 12.0 < c.recv_center - 12.0,
+                "row_w={row_w} 地址压到收包"
+            );
+            assert!(
+                c.recv_center + 12.0 < c.avg_center - AVG_HEADER_W / 2.0,
+                "row_w={row_w} 收包压到平均延迟"
+            );
+            assert!(
+                c.avg_center + AVG_HEADER_W / 2.0 < c.jit_center - 12.0,
+                "row_w={row_w} 平均延迟压到抖动"
+            );
+        }
+    }
+
+    /// 表头中心必须落在各自数据的中间，不能退化成贴左/贴右。
+    #[test]
+    fn header_centers_sit_inside_their_columns() {
+        let c = cols(728.0);
+        assert!((c.ip_center - (c.ip_x + IP_TEXT_W / 2.0)).abs() < 0.01);
+        assert!((c.recv_center - (c.recv_right - RECV_TEXT_W / 2.0)).abs() < 0.01);
+        assert!((c.avg_center - (c.avg_right - AVG_TEXT_W / 2.0)).abs() < 0.01);
+        assert!((c.jit_center - (c.jit_right - JIT_TEXT_W / 2.0)).abs() < 0.01);
     }
 
     #[test]
     fn columns_headers_do_not_overlap_bars() {
         let c = cols(572.0);
-        // 表头右对齐在 avg_right，不可能伸到条上（条起点本来就在 avg_right + BAR_GAP）
+        // 数据的数字仍右对齐在 avg_right，不会伸到条上（条起点在 avg_right + BAR_GAP）
         assert!(c.avg_right + BAR_GAP <= c.avg_bar.left() + 0.01);
-        // 表头左缘落在「收包」右缘之外
-        assert!(c.avg_right - AVG_HEADER_W >= c.recv_right);
+        // 表头居中后左缘仍落在「收包」右缘之外
+        assert!(c.avg_center - AVG_HEADER_W / 2.0 >= c.recv_right);
         // 「收包」24px 右对齐到 recv_right，不能碰地址列
         assert!(c.recv_right - 24.0 > c.ip_x + IP_W);
     }

@@ -200,7 +200,7 @@ impl App {
         self.jitter_max = scale::jitter_ceiling(peak_jit);
 
         // 下面五个字段必须同帧一致：末跳是目标、确实到达、端口测试通过。
-        // 漏掉 target_reached 就会出现「整行变绿却写着不通」这种更费解的矛盾。
+        // 漏掉 target_reached 就会出现「整行变绿、结论却写着中断」这种更费解的矛盾。
         self.last_cfg = Some(TraceConfig::new(self.host.clone(), target, self.proto));
         self.summary = Some(TraceSummary {
             hops: self.hops.clone(),
