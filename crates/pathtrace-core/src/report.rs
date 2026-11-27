@@ -44,19 +44,18 @@ pub fn render_report(
 
 /// 一句话结论（界面底部结论条与报告共用）。
 ///
-/// 设计原则：一行说清「通不通 + 断在哪」，不做无谓铺陈。
-/// 中断跳的 IP 不重复写在结论里——表格里那一行本来就是橙色高亮的。
+/// 设计原则：一行说清「端口层面发生了什么 + 断在哪」，不再加「通 / 不通」
+/// 这类前缀——那是同一件事的第二次编码，且四档状态压成两档必然造出
+/// 「半通」这种需要解释的词。好坏由界面上的圆点与文字颜色表达。
 pub fn conclusion(cfg: &TraceConfig, summary: &TraceSummary, port: Option<&PortTestResult>) -> String {
     if summary.cancelled {
         return "已手动停止，结果不完整".to_string();
     }
 
     // 探满 max_hops 仍未到达：这不是「断在第 N 跳」，而是跳数预算用完了
-    let hit_cap = !summary.cancelled
-        && !summary.target_reached
-        && summary.hops.len() >= cfg.max_hops as usize;
+    let hit_cap = !summary.target_reached && summary.hops.len() >= cfg.max_hops as usize;
     let break_at = if hit_cap {
-        Some(format!("已探满 {} 跳", cfg.max_hops))
+        Some(format!("{} 跳内未到达", cfg.max_hops))
     } else {
         summary
             .last_responder
@@ -67,14 +66,14 @@ pub fn conclusion(cfg: &TraceConfig, summary: &TraceSummary, port: Option<&PortT
         return if summary.target_reached {
             "已到达目标".to_string()
         } else {
-            break_at.unwrap_or_else(|| "无任何应答".to_string())
+            break_at.unwrap_or_else(|| "全程无回包".to_string())
         };
     };
 
     let base = p.conclusion(cfg.target, cfg.effective_port());
     match (p.verdict, break_at) {
         // 只有「无应答」才值得说断在哪；端口明明回了 RST，路径本身是通的
-        (PortVerdict::Timeout, Some(at)) => format!("{base} · {at}"),
+        (PortVerdict::Timeout | PortVerdict::Unreachable, Some(at)) => format!("{base} · {at}"),
         (PortVerdict::Timeout, None) => format!("{base}（全程无回包）"),
         _ => base,
     }
@@ -146,7 +145,7 @@ mod tests {
         c.max_hops = 2;
         let mut s = summary(Some((2, "10.0.0.2")), false, false);
         s.hops = vec![hop(1, "10.0.0.1"), hop(2, "10.0.0.2")];
-        assert_eq!(conclusion(&c, &s, None), "已探满 2 跳");
+        assert_eq!(conclusion(&c, &s, None), "2 跳内未到达");
     }
 
     /// 提前静默终止（未用满跳数）仍按「断在第 N 跳」表述。
@@ -167,7 +166,7 @@ mod tests {
         let p = port(PortVerdict::Timeout);
         assert_eq!(
             conclusion(&c, &s, Some(&p)),
-            "不通：15.34.97.182:13050 无应答 · 第 5 跳后中断"
+            "15.34.97.182:13050 无应答 · 第 5 跳后中断"
         );
     }
 
@@ -178,7 +177,32 @@ mod tests {
         let p = port(PortVerdict::Timeout);
         assert_eq!(
             conclusion(&c, &s, Some(&p)),
-            "不通：15.34.97.182:13050 无应答（全程无回包）"
+            "15.34.97.182:13050 无应答（全程无回包）"
+        );
+    }
+
+    /// 端口无应答且跳数预算用完：断点要说「30 跳内未到达」，不是「第 30 跳后中断」。
+    #[test]
+    fn timeout_with_full_hop_budget() {
+        let mut c = cfg(Protocol::Tcp, 13050);
+        c.max_hops = 2;
+        let mut s = summary(Some((2, "10.0.0.2")), false, false);
+        s.hops = vec![hop(1, "10.0.0.1"), hop(2, "10.0.0.2")];
+        let p = port(PortVerdict::Timeout);
+        assert_eq!(
+            conclusion(&c, &s, Some(&p)),
+            "15.34.97.182:13050 无应答 · 2 跳内未到达"
+        );
+    }
+
+    #[test]
+    fn unreachable_appends_break_hop() {
+        let c = cfg(Protocol::Tcp, 443);
+        let s = summary(Some((3, "10.0.0.2")), false, false);
+        let p = port(PortVerdict::Unreachable);
+        assert_eq!(
+            conclusion(&c, &s, Some(&p)),
+            "15.34.97.182:443 不可达 · 第 3 跳后中断"
         );
     }
 
@@ -187,15 +211,16 @@ mod tests {
         let c = cfg(Protocol::Tcp, 443);
         let s = summary(Some((9, "1.1.1.1")), true, false);
         let p = port(PortVerdict::Open);
-        assert_eq!(conclusion(&c, &s, Some(&p)), "通：15.34.97.182:443 端口开放");
+        assert_eq!(conclusion(&c, &s, Some(&p)), "15.34.97.182:443 端口开放");
     }
 
+    /// 目标可达但端口没开：直接说结果，不用「半通」这种自造词。
     #[test]
-    fn refused_is_half_open() {
+    fn refused_names_the_port_state() {
         let c = cfg(Protocol::Tcp, 80);
         let s = summary(Some((9, "1.1.1.1")), true, false);
         let p = port(PortVerdict::Refused);
-        assert_eq!(conclusion(&c, &s, Some(&p)), "半通：15.34.97.182:80 端口未开放");
+        assert_eq!(conclusion(&c, &s, Some(&p)), "15.34.97.182:80 端口未开放");
     }
 
     #[test]
@@ -210,6 +235,14 @@ mod tests {
         let c = cfg(Protocol::Icmp, 0);
         let s = summary(Some((1, "192.168.100.254")), false, false);
         assert_eq!(conclusion(&c, &s, None), "第 1 跳后中断");
+    }
+
+    /// 连第 1 跳都没回：不能只说「无任何应答」就完事，要说明是全程没有回包。
+    #[test]
+    fn no_reply_at_all() {
+        let c = cfg(Protocol::Icmp, 0);
+        let s = summary(None, false, false);
+        assert_eq!(conclusion(&c, &s, None), "全程无回包");
     }
 
     #[test]

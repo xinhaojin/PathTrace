@@ -1,4 +1,8 @@
-//! 端口连通性测试：复用 TCP 握手逻辑，结论分为 通 / 半通 / 不通。
+//! 端口连通性测试：复用 TCP 握手逻辑，按四种结果给出结论短语。
+//!
+//! 结论不写「通 / 半通 / 不通」这类前缀：界面上的圆点与文字颜色已经表达
+//! 好与坏，而「半通」是需要额外解释的自造词——它指的只是「目标可达、端口
+//! 未开放」，直接写出来即可。
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -19,14 +23,6 @@ pub enum PortVerdict {
 }
 
 impl PortVerdict {
-    pub fn label(self) -> &'static str {
-        match self {
-            PortVerdict::Open => "通",
-            PortVerdict::Refused => "半通",
-            PortVerdict::Timeout | PortVerdict::Unreachable => "不通",
-        }
-    }
-
     pub fn is_ok(self) -> bool {
         self == PortVerdict::Open
     }
@@ -40,15 +36,15 @@ pub struct PortTestResult {
 }
 
 impl PortTestResult {
-    /// 端口维度的结论短语，例如「通：223.5.5.5:80 端口开放」。
+    /// 端口维度的结论短语，例如「223.5.5.5:80 端口开放」。
     ///
     /// 只描述端口本身，不掺路径信息——路径中断位置由 `report::conclusion` 追加。
     pub fn conclusion(&self, target: Ipv4Addr, port: u16) -> String {
         match self.verdict {
-            PortVerdict::Open => format!("通：{target}:{port} 端口开放"),
-            PortVerdict::Refused => format!("半通：{target}:{port} 端口未开放"),
-            PortVerdict::Timeout => format!("不通：{target}:{port} 无应答"),
-            PortVerdict::Unreachable => format!("不通：{target}:{port} 不可达"),
+            PortVerdict::Open => format!("{target}:{port} 端口开放"),
+            PortVerdict::Refused => format!("{target}:{port} 端口未开放"),
+            PortVerdict::Timeout => format!("{target}:{port} 无应答"),
+            PortVerdict::Unreachable => format!("{target}:{port} 不可达"),
         }
     }
 }
