@@ -4,8 +4,8 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-  FILEVERSION 0,1,0,0
-  PRODUCTVERSION 0,1,0,0
+  FILEVERSION 0,1,1,0
+  PRODUCTVERSION 0,1,1,0
   FILEOS 0x40004
   FILETYPE 0x1
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
     BLOCK "080404b0"
     BEGIN
       VALUE "FileDescription", "PathTrace traceroute tool"
-      VALUE "FileVersion", "0.1.0.0"
+      VALUE "FileVersion", "0.1.1.0"
       VALUE "InternalName", "PathTrace"
       VALUE "OriginalFilename", "PathTrace.exe"
       VALUE "ProductName", "PathTrace"
-      VALUE "ProductVersion", "0.1.0.0"
+      VALUE "ProductVersion", "0.1.1.0"
     END
   END
   BLOCK "VarFileInfo"

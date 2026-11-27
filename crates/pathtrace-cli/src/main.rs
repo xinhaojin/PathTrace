@@ -47,9 +47,9 @@ fn usage() {
         "PathTrace CLI {}\n\
          \n\
          用法：\n\
-         \x20 pathtrace-cli trace <主机/IP> [选项]\n\
-         \x20 pathtrace-cli port-test <主机/IP> <端口> [--timeout 毫秒]\n\
-         \x20 pathtrace-cli spike <tcp|udp|icmp> <主机/IP> [--port 端口]\n\
+         \x20 PathTrace-cli trace <主机/IP> [选项]\n\
+         \x20 PathTrace-cli port-test <主机/IP> <端口> [--timeout 毫秒]\n\
+         \x20 PathTrace-cli spike <tcp|udp|icmp> <主机/IP> [--port 端口]\n\
          \n\
          选项：\n\
          \x20 -p, --proto <tcp|udp|icmp>   探测协议（默认 tcp）\n\

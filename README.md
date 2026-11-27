@@ -35,7 +35,7 @@ PathTrace 只做一件事：**从我这台机器到目标，中间经过哪些�
 - **SmartScreen 提示「Windows 已保护你的电脑」**：exe 没有代码签名。点「更多信息」→「仍要运行」。
 - **杀软报警**：WinDivert 是内核驱动 + 网络旁路，行为特征和抓包工具一致，被启发式规则命中很正常，加白即可（见「[已知限制](#已知限制)」）。
 
-命令行版 `pathtrace-cli.exe` 在同一页面，0.5 MB，脚本和回归排查用。
+命令行版 `PathTrace-cli.exe` 在同一页面，0.5 MB，脚本和回归排查用。
 
 只支持 Windows 10 / 11 x64，只做 IPv4。
 
@@ -93,15 +93,15 @@ exe 是 **windows 子系统**，启动后只有界面窗口，没有控制台黑
 
 ## 命令行（可选）
 
-`pathtrace-cli.exe` 是开发期回归用的，和 GUI 共用同一套探测核心：
+`PathTrace-cli.exe` 是开发期回归用的，和 GUI 共用同一套探测核心：
 
 ```
-pathtrace-cli trace 223.5.5.5                  # TCP 443
-pathtrace-cli trace www.qq.com -p icmp          # ICMP，普通终端即可
-pathtrace-cli trace 1.1.1.1 -p udp -P 33434     # UDP 指定固定目标端口
-pathtrace-cli trace 8.8.8.8 -p tcp -P 53 -n 5   # 每跳 5 次探测
-pathtrace-cli trace 8.8.8.8 -o result.txt       # 结果同时落盘
-pathtrace-cli port-test 223.5.5.5 443           # 只测端口连通性
+PathTrace-cli trace 223.5.5.5                  # TCP 443
+PathTrace-cli trace www.qq.com -p icmp          # ICMP，普通终端即可
+PathTrace-cli trace 1.1.1.1 -p udp -P 33434     # UDP 指定固定目标端口
+PathTrace-cli trace 8.8.8.8 -p tcp -P 53 -n 5   # 每跳 5 次探测
+PathTrace-cli trace 8.8.8.8 -o result.txt       # 结果同时落盘
+PathTrace-cli port-test 223.5.5.5 443           # 只测端口连通性
 ```
 
 选项：`-p/--proto` `-P/--port` `-m/--max-hops` `-n/--probes` `-t/--timeout` `--max-silent` `-o/--save`。其中 `-m` 范围 1–64、`--max-silent` 范围 1–20，越界会提示并按边界值继续（与界面同一套校验）；`-t` 不指定时 TCP 用 1200ms、UDP / ICMP 用 1500ms。
@@ -193,7 +193,7 @@ WinDivert 的 dll 和 sys 被编进 exe，首次运行时释放到 `%LOCALAPPDAT
 
 **命令行能不能不弹 UAC？**
 
-ICMP 模式可以：`pathtrace-cli trace 8.8.8.8 -p icmp` 不需要管理员。TCP / UDP 必须管理员，因为要看中间跳的报文只能靠 WinDivert，没有替代路径。
+ICMP 模式可以：`PathTrace-cli trace 8.8.8.8 -p icmp` 不需要管理员。TCP / UDP 必须管理员，因为要看中间跳的报文只能靠 WinDivert，没有替代路径。
 
 **支持 Win7 / 32 位 / ARM64 吗？**
 
@@ -207,7 +207,7 @@ ICMP 模式可以：`pathtrace-cli trace 8.8.8.8 -p icmp` 不需要管理员。T
 
 ```bash
 cargo build --release -p pathtrace-gui   # -> target/release/PathTrace.exe
-cargo build --release -p pathtrace-cli   # -> target/release/pathtrace-cli.exe
+cargo build --release -p pathtrace-cli   # -> target/release/PathTrace-cli.exe
 ```
 
 发布配置：静态 CRT（`+crt-static`）、`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`、`opt-level = "z"`。产物不依赖 VCRUNTIME140.dll，拷到干净机器上直接能跑。
@@ -217,7 +217,7 @@ cargo build --release -p pathtrace-cli   # -> target/release/pathtrace-cli.exe
 | 文件 | 体积 | 说明 |
 |---|---|---|
 | `PathTrace.exe` | 6.7 MB | GUI，含内嵌的 WinDivert |
-| `pathtrace-cli.exe` | 0.5 MB | 命令行，同一套探测核心 |
+| `PathTrace-cli.exe` | 0.5 MB | 命令行，同一套探测核心 |
 
 `dist/` 目录是给分发出的拷贝（已在 `.gitignore` 里排除）。不放心二进制来源的话，按上面的命令自己编译，产物与 Release 完全一致。
 
